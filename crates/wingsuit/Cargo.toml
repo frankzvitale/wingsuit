@@ -15,6 +15,7 @@ cuda = []
 [dependencies]
 ashpd.workspace = true
 base64.workspace = true
+clap.workspace = true
 font8x8.workspace = true
 jpeg-encoder.workspace = true
 pipewire.workspace = true
