@@ -1,0 +1,41 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "role": "model",
+        "parts": [
+          {
+            "text": "Highlighting and clicking the search input."
+          },
+          {
+            "functionCall": {
+              "id": "call_ann_1",
+              "name": "annotate_screen",
+              "args": {
+                "kind": "highlight_box",
+                "left": 200,
+                "top": 120,
+                "right": 780,
+                "bottom": 180,
+                "label": "Search bar"
+              }
+            }
+          },
+          {
+            "functionCall": {
+              "id": "call_type_1",
+              "name": "type_text_at",
+              "args": {
+                "x": 490,
+                "y": 150,
+                "text": "wingsuit wayland",
+                "press_enter": true,
+                "intent": "Focus search bar and submit query"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

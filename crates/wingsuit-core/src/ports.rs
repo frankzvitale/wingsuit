@@ -68,6 +68,43 @@ impl fmt::Debug for Frame {
     }
 }
 
+/// Summary of a previously executed or gated step kept in ephemeral RAM history.
+///
+/// Never stores raw desktop frames so turn history stays small and stateless on the server.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ActionHistoryEntry {
+    /// Provider call identifier when emitted by the model.
+    pub call_id: Option<String>,
+    /// Provider tool name when emitted by the model (e.g., `click_at`).
+    pub tool_name: Option<String>,
+    /// Human-readable intent of the action.
+    pub intent: String,
+    /// Whether the action was executed, previewed in dry-run, or denied.
+    pub status: ActionExecutionStatus,
+    /// True when the user explicitly approved a provider `require_confirmation` prompt.
+    pub safety_acknowledged: bool,
+}
+
+impl fmt::Debug for ActionHistoryEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActionHistoryEntry")
+            .field("call_id", &self.call_id)
+            .field("tool_name", &self.tool_name)
+            .field("intent", &"<redacted>")
+            .field("status", &self.status)
+            .field("safety_acknowledged", &self.safety_acknowledged)
+            .finish()
+    }
+}
+
+/// Outcome recorded for one step in [`ActionHistoryEntry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionExecutionStatus {
+    Executed,
+    Previewed,
+    Denied,
+}
+
 /// Request sent to an [`InferenceBackend`] for one planning turn.
 ///
 /// [`fmt::Debug`] intentionally redacts [`Self::instruction`] to its byte length so spoken
@@ -78,6 +115,8 @@ pub struct TurnRequest {
     pub instruction: String,
     /// Captured desktop frame accompanying the instruction.
     pub frame: Frame,
+    /// Ephemeral local history of recent steps and safety acknowledgements (RAM-only).
+    pub history: Vec<ActionHistoryEntry>,
     /// Must stay `false` on cloud APIs to prevent server-side conversation persistence.
     pub store_remote: bool,
 }
@@ -88,6 +127,7 @@ impl fmt::Debug for TurnRequest {
             .field("instruction", &"<redacted>")
             .field("instruction_len", &self.instruction.len())
             .field("frame", &self.frame)
+            .field("history_len", &self.history.len())
             .field("store_remote", &self.store_remote)
             .finish()
     }
@@ -179,12 +219,21 @@ mod tests {
                 cursor: None,
                 damage: vec![],
             },
+            history: vec![ActionHistoryEntry {
+                call_id: Some("call_1".into()),
+                tool_name: Some("click_at".into()),
+                intent: "secret intent phrase".into(),
+                status: ActionExecutionStatus::Executed,
+                safety_acknowledged: true,
+            }],
             store_remote: false,
         };
 
         let debug_output = format!("{request:?}");
+        let entry_debug = format!("{:?}", request.history[0]);
         assert!(!debug_output.contains("transfer funds"));
         assert!(!debug_output.contains("RAW_SECRET_PIXELS"));
+        assert!(!entry_debug.contains("secret intent phrase"));
         assert!(debug_output.contains("encoded_bytes_len: 23"));
         assert!(debug_output.contains("<redacted>"));
     }

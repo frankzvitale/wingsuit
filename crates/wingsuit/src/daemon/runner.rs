@@ -1,0 +1,441 @@
+//! Generic daemon loop driving `wingsuit-core`'s [`Session`] on a dedicated worker thread
+//! while serving instant non-blocking `abort`/`status` commands over a UNIX control socket.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Instant;
+
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::oneshot;
+use tracing::{info, instrument, warn};
+use wingsuit_core::{
+    DesktopAction, InferenceBackend, InputActuator, OverlaySurface, PortError, ScreenCapture,
+    Session, SessionOutcome, SessionPhase, SessionSnapshot,
+};
+
+use crate::daemon::control::{
+    ControlReply, ControlRequest, bind_control_socket, read_request, write_reply,
+};
+
+/// Zero-privilege actuator used in dry-run mode so virtual input protocols are never bound.
+#[derive(Debug, Default)]
+pub struct DryRunNoopActuator;
+
+impl InputActuator for DryRunNoopActuator {
+    fn execute(&mut self, _action: &DesktopAction) -> Result<(), PortError> {
+        Err(PortError::new(
+            "input",
+            "attempted OS actuation while dry-run actuator is active",
+        ))
+    }
+}
+
+struct SharedState {
+    snapshot: Mutex<SessionSnapshot>,
+    abort_flag: AtomicBool,
+    abort_reason: Mutex<Option<String>>,
+}
+
+impl SharedState {
+    fn new(snapshot: SessionSnapshot) -> Self {
+        Self {
+            snapshot: Mutex::new(snapshot),
+            abort_flag: AtomicBool::new(false),
+            abort_reason: Mutex::new(None),
+        }
+    }
+
+    fn record_abort(&self, reason: String) -> ControlReply {
+        if let Ok(mut slot) = self.abort_reason.lock() {
+            *slot = Some(reason.clone());
+        }
+        self.abort_flag.store(true, Ordering::SeqCst);
+
+        let arming_mode = if let Ok(mut snap) = self.snapshot.lock() {
+            snap.phase = SessionPhase::PausedByTakeover;
+            snap.pause_reason = Some(reason);
+            format!("{:?}", snap.arming_mode)
+        } else {
+            "DryRun".into()
+        };
+
+        ControlReply {
+            ok: true,
+            state: SessionPhase::PausedByTakeover.as_str().into(),
+            arming_mode,
+            message: "session paused by takeover".into(),
+        }
+    }
+
+    fn take_abort_reason(&self) -> Option<String> {
+        if !self.abort_flag.swap(false, Ordering::SeqCst) {
+            return None;
+        }
+        let reason = self.abort_reason.lock().ok().and_then(|mut g| g.take());
+        Some(reason.unwrap_or_else(|| "kill switch".into()))
+    }
+
+    fn update_snapshot(&self, snapshot: SessionSnapshot) {
+        if let Ok(mut guard) = self.snapshot.lock() {
+            *guard = snapshot;
+        }
+    }
+
+    fn status_reply(&self) -> ControlReply {
+        let Ok(snap) = self.snapshot.lock() else {
+            return ControlReply {
+                ok: false,
+                state: "unknown".into(),
+                arming_mode: "DryRun".into(),
+                message: "status lock poisoned".into(),
+            };
+        };
+        ControlReply {
+            ok: true,
+            state: snap.phase.as_str().into(),
+            arming_mode: format!("{:?}", snap.arming_mode),
+            message: format!(
+                "state={} mode={:?} history={}",
+                snap.phase.as_str(),
+                snap.arming_mode,
+                snap.history_len
+            ),
+        }
+    }
+}
+
+enum WorkerCommand {
+    Request {
+        request: ControlRequest,
+        reply_tx: oneshot::Sender<ControlReply>,
+    },
+    Shutdown,
+}
+
+struct SessionWorker<C, I, A, O> {
+    session: Session,
+    capture: C,
+    inference: I,
+    actuator: A,
+    overlay: O,
+    started_at: Instant,
+    shared: Arc<SharedState>,
+}
+
+impl<C, I, A, O> SessionWorker<C, I, A, O>
+where
+    C: ScreenCapture,
+    I: InferenceBackend,
+    A: InputActuator,
+    O: OverlaySurface,
+{
+    fn run(mut self, rx: &mpsc::Receiver<WorkerCommand>) {
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                WorkerCommand::Shutdown => {
+                    let _ = self.overlay.clear();
+                    break;
+                }
+                WorkerCommand::Request { request, reply_tx } => {
+                    let reply = self.handle_request(request);
+                    let _ = reply_tx.send(reply);
+                }
+            }
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn handle_request(&mut self, request: ControlRequest) -> ControlReply {
+        let result = match request {
+            ControlRequest::Abort { reason } => self.handle_abort(reason),
+            ControlRequest::Confirm => self.handle_confirm(true),
+            ControlRequest::Deny => self.handle_confirm(false),
+            ControlRequest::Resume => self.handle_resume(),
+            ControlRequest::Status => Ok(self.shared.status_reply().message),
+            ControlRequest::Instruct { instruction } => self.handle_instruction(instruction),
+        };
+
+        let snapshot = self.session.snapshot();
+        self.shared.update_snapshot(snapshot.clone());
+        match result {
+            Ok(message) => ControlReply {
+                ok: true,
+                state: snapshot.phase.as_str().into(),
+                arming_mode: format!("{:?}", snapshot.arming_mode),
+                message,
+            },
+            Err(err) => ControlReply {
+                ok: false,
+                state: snapshot.phase.as_str().into(),
+                arming_mode: format!("{:?}", snapshot.arming_mode),
+                message: err.to_string(),
+            },
+        }
+    }
+
+    fn handle_abort(&mut self, reason: Option<String>) -> Result<String, PortError> {
+        let _ = self.shared.take_abort_reason();
+        let detail = reason.unwrap_or_else(|| "kill switch".into());
+        self.session.trigger_takeover(detail, &mut self.overlay)?;
+        Ok("session paused by takeover".into())
+    }
+
+    fn handle_confirm(&mut self, approved: bool) -> Result<String, PortError> {
+        let now_ms = self.now_ms();
+        let outcome = self.session.confirm_pending_at(
+            approved,
+            now_ms,
+            &mut self.actuator,
+            &mut self.overlay,
+        )?;
+        Ok(format_outcome(&outcome))
+    }
+
+    fn handle_resume(&mut self) -> Result<String, PortError> {
+        let _ = self.shared.take_abort_reason();
+        self.session.resume(&mut self.overlay)?;
+        Ok("session resumed".into())
+    }
+
+    fn handle_instruction(&mut self, instruction: String) -> Result<String, PortError> {
+        if let Some(reason) = self.shared.take_abort_reason() {
+            self.session
+                .trigger_takeover(reason.clone(), &mut self.overlay)?;
+            return Ok(format_outcome(&SessionOutcome::PausedByTakeover { reason }));
+        }
+
+        let shared = Arc::clone(&self.shared);
+        let started_at = self.started_at;
+        let outcome = self.session.run_instruction_with_hooks(
+            instruction,
+            &mut self.capture,
+            &mut self.inference,
+            &mut self.actuator,
+            &mut self.overlay,
+            || shared.take_abort_reason(),
+            |_| u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+        )?;
+        Ok(format_outcome(&outcome))
+    }
+}
+
+/// Long-lived daemon serving [`ControlRequest`]s against concrete or fake ports.
+pub struct DaemonServer<C, I, A, O> {
+    session: Option<Session>,
+    capture: Option<C>,
+    inference: Option<I>,
+    actuator: Option<A>,
+    overlay: Option<O>,
+    socket_path: PathBuf,
+    listener: UnixListener,
+    shared: Arc<SharedState>,
+}
+
+impl<C, I, A, O> std::fmt::Debug for DaemonServer<C, I, A, O> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonServer")
+            .field("socket_path", &self.socket_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C, I, A, O> Drop for DaemonServer<C, I, A, O> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+impl<C, I, A, O> DaemonServer<C, I, A, O>
+where
+    C: ScreenCapture + Send + 'static,
+    I: InferenceBackend + Send + 'static,
+    A: InputActuator + Send + 'static,
+    O: OverlaySurface + Send + 'static,
+{
+    /// Binds the control socket and prepares the daemon for serving.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if the UNIX control socket cannot be bound.
+    pub fn bind(
+        socket_path: PathBuf,
+        session: Session,
+        capture: C,
+        inference: I,
+        actuator: A,
+        overlay: O,
+    ) -> Result<Self, PortError> {
+        let listener = bind_control_socket(&socket_path)?;
+        let shared = Arc::new(SharedState::new(session.snapshot()));
+        Ok(Self {
+            session: Some(session),
+            capture: Some(capture),
+            inference: Some(inference),
+            actuator: Some(actuator),
+            overlay: Some(overlay),
+            socket_path,
+            listener,
+            shared,
+        })
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Spawns the dedicated session worker thread and serves incoming UNIX control socket
+    /// connections until `shutdown` resolves.
+    ///
+    /// `Status` and `Abort` reply immediately without waiting for any in-flight inference turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if the worker thread fails to spawn or accepting fails fatally.
+    #[instrument(skip_all, fields(socket = %self.socket_path.display()))]
+    pub async fn serve_until(
+        &mut self,
+        mut shutdown: oneshot::Receiver<()>,
+    ) -> Result<(), PortError> {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let worker = self.take_worker()?;
+        let worker_handle = thread::Builder::new()
+            .name("wingsuit-session".into())
+            .spawn(move || worker.run(&cmd_rx))
+            .map_err(|err| PortError::new("daemon", format!("spawn session thread: {err}")))?;
+
+        info!(socket = %self.socket_path.display(), "wingsuit daemon listening");
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => {
+                    let _ = cmd_tx.send(WorkerCommand::Shutdown);
+                    let _ = tokio::task::spawn_blocking(move || worker_handle.join()).await;
+                    return Ok(());
+                }
+                accepted = self.listener.accept() => {
+                    let (stream, _) = accepted
+                        .map_err(|err| PortError::new("control", format!("accept failed: {err}")))?;
+                    let tx = cmd_tx.clone();
+                    let shared = Arc::clone(&self.shared);
+                    tokio::spawn(async move {
+                        handle_client_connection(stream, tx, shared).await;
+                    });
+                }
+            }
+        }
+    }
+
+    fn take_worker(&mut self) -> Result<SessionWorker<C, I, A, O>, PortError> {
+        let session = self
+            .session
+            .take()
+            .ok_or_else(|| PortError::new("daemon", "daemon already started"))?;
+        let capture = self
+            .capture
+            .take()
+            .ok_or_else(|| PortError::new("daemon", "capture already moved"))?;
+        let inference = self
+            .inference
+            .take()
+            .ok_or_else(|| PortError::new("daemon", "inference already moved"))?;
+        let actuator = self
+            .actuator
+            .take()
+            .ok_or_else(|| PortError::new("daemon", "actuator already moved"))?;
+        let overlay = self
+            .overlay
+            .take()
+            .ok_or_else(|| PortError::new("daemon", "overlay already moved"))?;
+
+        Ok(SessionWorker {
+            session,
+            capture,
+            inference,
+            actuator,
+            overlay,
+            started_at: Instant::now(),
+            shared: Arc::clone(&self.shared),
+        })
+    }
+}
+
+async fn handle_client_connection(
+    mut stream: UnixStream,
+    cmd_tx: mpsc::Sender<WorkerCommand>,
+    shared: Arc<SharedState>,
+) {
+    let request = match read_request(&mut stream).await {
+        Ok(req) => req,
+        Err(err) => {
+            warn!(error = %err, "ignoring malformed control request");
+            return;
+        }
+    };
+
+    let reply = dispatch_socket_request(request, &cmd_tx, &shared).await;
+    if let Err(err) = write_reply(&mut stream, &reply).await {
+        warn!(error = %err, "failed writing control reply");
+    }
+}
+
+async fn dispatch_socket_request(
+    request: ControlRequest,
+    cmd_tx: &mpsc::Sender<WorkerCommand>,
+    shared: &Arc<SharedState>,
+) -> ControlReply {
+    match request {
+        ControlRequest::Status => shared.status_reply(),
+        ControlRequest::Abort { reason } => {
+            let detail = reason.unwrap_or_else(|| "kill switch".into());
+            let immediate = shared.record_abort(detail.clone());
+            let (reply_tx, _ignored) = oneshot::channel();
+            let _ = cmd_tx.send(WorkerCommand::Request {
+                request: ControlRequest::Abort {
+                    reason: Some(detail),
+                },
+                reply_tx,
+            });
+            immediate
+        }
+        other => {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if cmd_tx
+                .send(WorkerCommand::Request {
+                    request: other,
+                    reply_tx,
+                })
+                .is_err()
+            {
+                return ControlReply {
+                    ok: false,
+                    state: "stopped".into(),
+                    arming_mode: "DryRun".into(),
+                    message: "session worker unavailable".into(),
+                };
+            }
+            reply_rx.await.unwrap_or_else(|_| ControlReply {
+                ok: false,
+                state: "stopped".into(),
+                arming_mode: "DryRun".into(),
+                message: "session worker dropped reply".into(),
+            })
+        }
+    }
+}
+
+fn format_outcome(outcome: &SessionOutcome) -> String {
+    match outcome {
+        SessionOutcome::Executed { count } => format!("executed {count} action(s)"),
+        SessionOutcome::Previewed { count } => format!("previewed {count} action(s) in dry-run"),
+        SessionOutcome::AwaitingConfirmation { reason } => {
+            format!("awaiting confirmation: {reason}")
+        }
+        SessionOutcome::Blocked { reason } => format!("blocked: {reason}"),
+        SessionOutcome::PausedByTakeover { reason } => format!("paused by takeover: {reason}"),
+    }
+}

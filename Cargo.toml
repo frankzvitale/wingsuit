@@ -13,7 +13,27 @@ rust-version = "1.100"
 repository = "https://github.com/frankzvitale/wingsuit"
 
 [workspace.dependencies]
+ashpd = { version = "0.14.3", features = ["screencast"] }
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+font8x8 = "0.3.1"
+jpeg-encoder = "0.7.1"
+pipewire = "0.10.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["charset", "http2", "json", "rustls-no-provider"] }
+rustix = { version = "1.1.6", features = ["fs"] }
+rustls = { version = "0.23.36", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+smithay-client-toolkit = { version = "0.21.1", default-features = false }
+tiny-skia = { version = "0.12.0", default-features = false, features = ["simd", "std"] }
+tokio = { version = "1.54.2", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+wayland-client = "0.31.15"
+wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 wingsuit-core = { path = "crates/wingsuit-core", version = "0.1.0" }
+xkbcommon = { version = "0.9.0", features = ["wayland"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -23,6 +43,7 @@ unreachable_pub = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+await_holding_lock = "deny"
 cognitive_complexity = "deny"
 disallowed_methods = "deny"
 disallowed_types = "deny"
@@ -38,3 +59,10 @@ todo = "warn"
 unimplemented = "deny"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
+
+[profile.release]
+lto = "thin"
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2

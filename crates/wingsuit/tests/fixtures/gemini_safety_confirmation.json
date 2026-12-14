@@ -1,0 +1,39 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "role": "model",
+        "parts": [
+          {
+            "functionCall": {
+              "id": "call_ann_q",
+              "name": "annotate_screen",
+              "args": {
+                "kind": "question_prompt",
+                "x": 820,
+                "y": 640,
+                "question": "Send this message to the external recipient?"
+              }
+            }
+          },
+          {
+            "functionCall": {
+              "id": "call_send_1",
+              "name": "click_at",
+              "args": {
+                "x": 820,
+                "y": 640,
+                "button": "left",
+                "intent": "Click Send button",
+                "safety_decision": {
+                  "decision": "require_confirmation",
+                  "explanation": "Sending an external email cannot be undone."
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

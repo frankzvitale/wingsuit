@@ -51,11 +51,13 @@ impl OverlaySurface for FakeOverlay {
 struct FakeInference {
     response: TurnResponse,
     saw_store_remote_false: bool,
+    last_history: Vec<wingsuit_core::ActionHistoryEntry>,
 }
 
 impl InferenceBackend for FakeInference {
     fn plan_turn(&mut self, request: &TurnRequest) -> Result<TurnResponse, PortError> {
         self.saw_store_remote_false = !request.store_remote;
+        self.last_history.clone_from(&request.history);
         Ok(self.response.clone())
     }
 }
@@ -88,6 +90,7 @@ impl FakeRig {
             inference: FakeInference {
                 response,
                 saw_store_remote_false: false,
+                last_history: Vec::new(),
             },
         }
     }
@@ -115,6 +118,8 @@ fn rect(left: u16, top: u16, right: u16, bottom: u16) -> ViewportRect {
 
 fn click_step(at: ViewportPoint, intent: &str, safety: ProviderSafetyHint) -> ProposedStep {
     ProposedStep {
+        call_id: Some("call_click_1".into()),
+        tool_name: Some("click_at".into()),
         action: DesktopAction::Click {
             at,
             button: MouseButton::Left,
@@ -240,5 +245,64 @@ fn resume_restores_execution_after_takeover() {
         rig.run("open menu"),
         Ok(SessionOutcome::Executed { count: 1 })
     );
+    assert_eq!(rig.actuator.executed.len(), 1);
+}
+
+#[test]
+fn safety_acknowledgement_propagates_to_next_turn_history() {
+    let response = TurnResponse {
+        steps: vec![click_step(
+            point(300, 400),
+            "Send email",
+            ProviderSafetyHint::RequireConfirmation {
+                explanation: "External message".into(),
+            },
+        )],
+        annotations: vec![],
+        message: None,
+    };
+    let mut rig = FakeRig::new(ArmingMode::Armed, response);
+
+    assert!(matches!(
+        rig.run("send draft"),
+        Ok(SessionOutcome::AwaitingConfirmation { .. })
+    ));
+    assert_eq!(
+        rig.session
+            .confirm_pending(true, &mut rig.actuator, &mut rig.overlay),
+        Ok(SessionOutcome::Executed { count: 1 })
+    );
+
+    rig.inference.response = TurnResponse::default();
+    assert_eq!(rig.run("done"), Ok(SessionOutcome::Executed { count: 0 }));
+    assert_eq!(rig.inference.last_history.len(), 1);
+    assert!(rig.inference.last_history[0].safety_acknowledged);
+}
+
+#[test]
+fn cursor_drift_in_incoming_frame_triggers_automatic_takeover() {
+    let response = TurnResponse {
+        steps: vec![click_step(
+            point(500, 500),
+            "Click target",
+            ProviderSafetyHint::Regular,
+        )],
+        annotations: vec![],
+        message: None,
+    };
+    let mut rig = FakeRig::new(ArmingMode::Armed, response);
+    rig.capture.frame.timestamp_ms = 1_000;
+    rig.capture.frame.cursor = Some(point(500, 500));
+    assert_eq!(
+        rig.run("step one"),
+        Ok(SessionOutcome::Executed { count: 1 })
+    );
+
+    rig.capture.frame.timestamp_ms = 1_400;
+    rig.capture.frame.cursor = Some(point(750, 500));
+    assert!(matches!(
+        rig.run("step two"),
+        Ok(SessionOutcome::PausedByTakeover { .. })
+    ));
     assert_eq!(rig.actuator.executed.len(), 1);
 }
