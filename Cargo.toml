@@ -13,8 +13,11 @@ rust-version = "1.100"
 repository = "https://github.com/frankzvitale/wingsuit"
 
 [workspace.dependencies]
+ashpd = { version = "0.14.3", features = ["screencast"] }
 base64 = "0.23.1"
 font8x8 = "0.3.1"
+jpeg-encoder = "0.7.1"
+pipewire = "0.10.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["charset", "http2", "json", "rustls-no-provider"] }
 rustix = { version = "1.1.6", features = ["fs"] }
 rustls = { version = "0.23.36", default-features = false, features = ["ring", "std", "tls12"] }
