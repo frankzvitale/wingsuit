@@ -5,6 +5,13 @@ inputs:
   # Temporary convco fallback; remove after its regular package builds again.
   nixpkgs-stable:
     url: github:NixOS/nixpkgs/nixos-26.05
+  rust-overlay:
+    url: github:oxalica/rust-overlay
+    overlays:
+      - default
+    inputs:
+      nixpkgs:
+        follows: nixpkgs
   treefmt-nix:
     url: github:numtide/treefmt-nix
     inputs:

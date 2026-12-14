@@ -9,6 +9,8 @@
 
 let
   stablePkgs = inputs.nixpkgs-stable.legacyPackages.${pkgs.stdenv.hostPlatform.system};
+  rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+
   # A stale lock must not fail unrelated work, so check a lock only when it
   # differs from the merge-base with origin/master. Skip before origin/master exists.
   lockPolicyCheck = lockFile: policy: {
@@ -44,14 +46,13 @@ let
     "json"
   ];
 
-  rustHookFiles = "\\.rs$|(^|/)Cargo\\.(toml|lock)$|^(clippy|deny)\\.toml$|^devenv\\.(nix|yaml|lock)$";
+  rustHookFiles = "\\.rs$|(^|/)Cargo\\.(toml|lock)$|^(clippy|deny|rust-toolchain)\\.toml$|^\\.config/nextest\\.toml$|^devenv\\.(nix|yaml|lock)$";
   rustEnvironment = ''
     export PATH="${
       lib.makeBinPath [
-        pkgs.cargo
-        pkgs.rustc
-        pkgs.clippy
+        rustToolchain
         pkgs.cargo-nextest
+        pkgs.mold
         pkgs.pkg-config
       ]
     }:$PATH"
@@ -61,7 +62,8 @@ in
 {
   languages.rust = {
     enable = true;
-    channel = "nixpkgs";
+    toolchainFile = ./rust-toolchain.toml;
+    mold.enable = true;
   };
 
   treefmt = {
@@ -69,7 +71,10 @@ in
     config = {
       programs = {
         nixfmt.enable = true;
-        rustfmt.enable = true;
+        rustfmt = {
+          enable = true;
+          package = rustToolchain;
+        };
         prettier = {
           enable = true;
           includes = map (extension: "*.${extension}") prettierExtensions;
@@ -170,12 +175,13 @@ in
       '';
     };
     rust-test = {
-      description = "Run fast workspace tests with cargo-nextest";
+      description = "Run fast workspace tests with cargo-nextest plus doctests";
       exec = ''
         ${rustEnvironment}
         set -euo pipefail
         cd ${lib.escapeShellArg config.devenv.root}
         cargo nextest run --workspace "$@"
+        cargo test --doc --workspace
       '';
     };
     rust-deny = {
@@ -184,7 +190,7 @@ in
         ${rustEnvironment}
         set -euo pipefail
         cd ${lib.escapeShellArg config.devenv.root}
-        ${lib.getExe pkgs.cargo-deny} check bans licenses sources "$@"
+        ${lib.getExe pkgs.cargo-deny} --offline check bans licenses sources "$@"
       '';
     };
     nix-checks = {
@@ -213,7 +219,6 @@ in
     nixd
     pkg-config
     prettier
-    rust-analyzer
     shfmt
     tombi
   ];

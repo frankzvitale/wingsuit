@@ -3,30 +3,55 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
     {
       self,
       nixpkgs,
+      rust-overlay,
     }:
     let
       inherit (nixpkgs) lib;
       systems = [ "x86_64-linux" ];
       forAllSystems = lib.genAttrs systems;
+      workspaceVersion = (lib.importTOML ./Cargo.toml).workspace.package.version;
+
+      mkPkgs =
+        {
+          system,
+          allowUnfree ? false,
+        }:
+        import nixpkgs {
+          inherit system;
+          overlays = [ rust-overlay.overlays.default ];
+          config = lib.optionalAttrs allowUnfree { allowUnfree = true; };
+        };
 
       mkWingsuit =
         {
           pkgs,
           cudaSupport ? false,
         }:
-        pkgs.rustPlatform.buildRustPackage {
+        let
+          rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = rustToolchain;
+            rustc = rustToolchain;
+          };
+        in
+        rustPlatform.buildRustPackage {
           pname = if cudaSupport then "wingsuit-cuda" else "wingsuit";
-          version = "0.1.0";
+          version = workspaceVersion;
 
           src = lib.fileset.toSource {
             root = ./.;
             fileset = lib.fileset.unions [
+              ./.config
               ./Cargo.toml
               ./Cargo.lock
               ./crates
@@ -54,10 +79,10 @@
       packages = forAllSystems (
         system:
         let
-          pkgs = nixpkgs.legacyPackages.${system};
-          pkgsUnfree = import nixpkgs {
+          pkgs = mkPkgs { inherit system; };
+          pkgsUnfree = mkPkgs {
             inherit system;
-            config.allowUnfree = true;
+            allowUnfree = true;
           };
         in
         {

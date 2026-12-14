@@ -1,0 +1,11 @@
+[profile.default]
+fail-fast = true
+retries = 0
+slow-timeout = { period = "5s", terminate-after = 4 }
+leak-timeout = { period = "100ms", result = "fail" }
+
+[profile.ci]
+fail-fast = false
+retries = 0
+slow-timeout = { period = "10s", terminate-after = 3, on-timeout = "fail" }
+leak-timeout = { period = "500ms", result = "fail" }
