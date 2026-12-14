@@ -16,8 +16,8 @@ pub enum TakeoverReason {
         expected: ViewportPoint,
         observed: ViewportPoint,
     },
-    /// Explicit kill-switch hotkey or control-socket abort.
-    ExplicitAbort { detail: String },
+    /// Explicit kill-switch hotkey or control-socket takeover request.
+    ExplicitTakeover { detail: String },
 }
 
 impl TakeoverReason {
@@ -31,7 +31,7 @@ impl TakeoverReason {
                 observed.x(),
                 observed.y()
             ),
-            Self::ExplicitAbort { detail } => detail.clone(),
+            Self::ExplicitTakeover { detail } => detail.clone(),
         }
     }
 }

@@ -182,6 +182,15 @@ impl ActiveLayerOverlay {
     }
 
     fn draw(&mut self, annotations: &[Annotation]) -> Result<(), PortError> {
+        if !self.state.configured {
+            self.event_queue.roundtrip(&mut self.state).map_err(|err| {
+                PortError::new("overlay", format!("configure wait failed: {err}"))
+            })?;
+        }
+        if !self.state.configured {
+            return Ok(());
+        }
+
         let width = self.state.width.max(1);
         let height = self.state.height.max(1);
         let stride = i32::try_from(width.saturating_mul(4))
@@ -202,7 +211,7 @@ impl ActiveLayerOverlay {
             )
             .map_err(|err| PortError::new("overlay", format!("create_buffer failed: {err}")))?;
 
-        render_annotations(canvas, width, height, annotations, self.state.pixel_format);
+        render_annotations(canvas, width, height, annotations, self.state.pixel_format)?;
 
         let wl_surface = self.state.layer.wl_surface();
         buffer
@@ -216,9 +225,9 @@ impl ActiveLayerOverlay {
         );
         self.state.layer.commit();
 
-        self.event_queue.roundtrip(&mut self.state).map_err(|err| {
-            PortError::new("overlay", format!("overlay commit roundtrip failed: {err}"))
-        })?;
+        self.event_queue
+            .flush()
+            .map_err(|err| PortError::new("overlay", format!("overlay flush failed: {err}")))?;
         Ok(())
     }
 }

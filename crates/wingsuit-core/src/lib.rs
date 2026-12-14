@@ -17,7 +17,7 @@ pub use ports::{
 };
 pub use safety::{ArmingMode, ProviderSafetyHint, SafetyGate, SafetyVerdict};
 pub use session::{
-    ControlCommand, MAX_HISTORY_ENTRIES, Session, SessionOutcome, SessionSnapshot, SessionState,
+    MAX_HISTORY_ENTRIES, Session, SessionOutcome, SessionPhase, SessionSnapshot, SessionState,
 };
 pub use takeover::{
     CursorTakeoverDetector, DEFAULT_MAX_DRIFT_UNITS, DEFAULT_SETTLE_WINDOW_MS, TakeoverReason,

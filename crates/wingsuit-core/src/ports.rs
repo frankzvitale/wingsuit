@@ -75,6 +75,8 @@ impl fmt::Debug for Frame {
 pub struct ActionHistoryEntry {
     /// Provider call identifier when emitted by the model.
     pub call_id: Option<String>,
+    /// Provider tool name when emitted by the model (e.g., `click_at`).
+    pub tool_name: Option<String>,
     /// Human-readable intent of the action.
     pub intent: String,
     /// Whether the action was executed, previewed in dry-run, or denied.
@@ -87,6 +89,7 @@ impl fmt::Debug for ActionHistoryEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ActionHistoryEntry")
             .field("call_id", &self.call_id)
+            .field("tool_name", &self.tool_name)
             .field("intent", &"<redacted>")
             .field("status", &self.status)
             .field("safety_acknowledged", &self.safety_acknowledged)
@@ -218,6 +221,7 @@ mod tests {
             },
             history: vec![ActionHistoryEntry {
                 call_id: Some("call_1".into()),
+                tool_name: Some("click_at".into()),
                 intent: "secret intent phrase".into(),
                 status: ActionExecutionStatus::Executed,
                 safety_acknowledged: true,

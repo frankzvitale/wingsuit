@@ -1,11 +1,17 @@
 //! Command-line interface for running the Wingsuit daemon and sending control commands.
 
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "interactive CLI prints daemon replies and confirmation prompts to the user terminal"
+)]
+
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::sync::oneshot;
-use wingsuit_core::{ArmingMode, PortError, SafetyGate, Session};
+use wingsuit_core::{ArmingMode, DesktopAction, InputActuator, PortError, SafetyGate, Session};
 
 use crate::cuda_compiled;
 use crate::daemon::{
@@ -32,8 +38,12 @@ pub struct Cli {
 pub enum Command {
     /// Start the Wayland capture, overlay, Gemini inference, and control-socket daemon.
     Run {
-        /// Arm live virtual pointer/keyboard actuation (default is dry-run overlay preview).
-        #[arg(long)]
+        /// Preview intended actions on the overlay without dispatching OS input (default).
+        #[arg(long, conflicts_with = "armed")]
+        dry_run: bool,
+
+        /// Arm live virtual pointer/keyboard actuation (explicit opt-in).
+        #[arg(long, conflicts_with = "dry_run")]
         armed: bool,
 
         /// Optional initial instruction to run immediately once connected.
@@ -71,6 +81,21 @@ pub enum Command {
     Version,
 }
 
+#[derive(Debug)]
+enum LiveActuator {
+    Armed(WaylandVirtualInput),
+    DryRun(DryRunNoopActuator),
+}
+
+impl InputActuator for LiveActuator {
+    fn execute(&mut self, action: &DesktopAction) -> Result<(), PortError> {
+        match self {
+            Self::Armed(inner) => inner.execute(action),
+            Self::DryRun(inner) => inner.execute(action),
+        }
+    }
+}
+
 /// Executes a parsed [`Cli`] command and returns a user-facing status line on success.
 ///
 /// # Errors
@@ -82,6 +107,7 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
         None | Some(Command::Version) => Ok(format!("wingsuit {}", env!("CARGO_PKG_VERSION"))),
         Some(Command::Status) => query_status(&socket).await,
         Some(Command::Run {
+            dry_run: _,
             armed,
             instruction,
             model,
@@ -150,36 +176,26 @@ async fn run_live_daemon(
         runtime.clone(),
     )?;
 
-    let capture = WaylandScreenCapture::connect(&runtime)?;
+    let capture = WaylandScreenCapture::connect().await?;
     let overlay = if no_overlay {
         WaylandOverlay::noop()
     } else {
         WaylandOverlay::connect_or_noop()
     };
-
+    let actuator = if armed {
+        LiveActuator::Armed(WaylandVirtualInput::connect(runtime)?)
+    } else {
+        LiveActuator::DryRun(DryRunNoopActuator)
+    };
     let arming = if armed {
         ArmingMode::Armed
     } else {
         ArmingMode::DryRun
     };
-    let session = Session::new(arming, SafetyGate::conservative());
 
-    if armed {
-        let actuator = WaylandVirtualInput::connect(runtime)?;
-        let mut daemon =
-            DaemonServer::bind(socket, session, capture, inference, actuator, overlay)?;
-        drive_daemon_interactive(&mut daemon, initial_instruction).await
-    } else {
-        let mut daemon = DaemonServer::bind(
-            socket,
-            session,
-            capture,
-            inference,
-            DryRunNoopActuator,
-            overlay,
-        )?;
-        drive_daemon_interactive(&mut daemon, initial_instruction).await
-    }
+    let session = Session::new(arming, SafetyGate::conservative());
+    let mut daemon = DaemonServer::bind(socket, session, capture, inference, actuator, overlay)?;
+    drive_daemon_interactive(&mut daemon, initial_instruction).await
 }
 
 async fn drive_daemon_interactive<C, I, A, O>(
@@ -187,17 +203,26 @@ async fn drive_daemon_interactive<C, I, A, O>(
     initial_instruction: Option<String>,
 ) -> Result<String, PortError>
 where
-    C: wingsuit_core::ScreenCapture,
-    I: wingsuit_core::InferenceBackend,
-    A: wingsuit_core::InputActuator,
-    O: wingsuit_core::OverlaySurface,
+    C: wingsuit_core::ScreenCapture + Send + 'static,
+    I: wingsuit_core::InferenceBackend + Send + 'static,
+    A: wingsuit_core::InputActuator + Send + 'static,
+    O: wingsuit_core::OverlaySurface + Send + 'static,
 {
-    if let Some(instruction) = initial_instruction {
-        let _ = daemon.handle_request(ControlRequest::Instruct { instruction });
-    }
-
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let socket_for_initial = daemon.socket_path().to_path_buf();
     let socket_for_stdin = daemon.socket_path().to_path_buf();
+
+    if let Some(instruction) = initial_instruction {
+        tokio::spawn(async move {
+            emit_control_result(
+                send_control_request(
+                    &socket_for_initial,
+                    &ControlRequest::Instruct { instruction },
+                )
+                .await,
+            );
+        });
+    }
 
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
@@ -221,7 +246,7 @@ async fn forward_stdin_lines(socket: PathBuf) {
         }
         let req = match trimmed {
             "/abort" => ControlRequest::Abort {
-                reason: Some("stdin abort".into()),
+                reason: Some("stdin takeover".into()),
             },
             "/confirm" => ControlRequest::Confirm,
             "/deny" => ControlRequest::Deny,
@@ -231,6 +256,14 @@ async fn forward_stdin_lines(socket: PathBuf) {
                 instruction: other.to_owned(),
             },
         };
-        let _ = send_control_request(&socket, &req).await;
+        emit_control_result(send_control_request(&socket, &req).await);
+    }
+}
+
+fn emit_control_result(result: Result<ControlReply, PortError>) {
+    match result {
+        Ok(reply) if reply.ok => println!("{}", format_reply(&reply)),
+        Ok(reply) => eprintln!("error: {}", format_reply(&reply)),
+        Err(err) => eprintln!("error: {err}"),
     }
 }

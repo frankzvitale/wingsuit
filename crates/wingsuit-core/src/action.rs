@@ -77,6 +77,8 @@ pub enum Annotation {
 pub struct ProposedStep {
     /// Optional provider tool-call identifier used to correlate action outcomes and safety acknowledgements.
     pub call_id: Option<String>,
+    /// Optional provider tool name (e.g., `click_at`) for structured function responses.
+    pub tool_name: Option<String>,
     pub action: DesktopAction,
     /// Short human-readable rationale explaining why the model chose this action.
     pub intent: String,

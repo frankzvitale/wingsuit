@@ -87,6 +87,7 @@ fn dispatch_function_call(call: &FunctionCall, out: &mut TurnResponse) -> Result
     for action in actions {
         out.steps.push(ProposedStep {
             call_id: call.id.clone(),
+            tool_name: Some(call.name.clone()),
             action,
             intent: intent.clone(),
             provider_safety: safety.clone(),

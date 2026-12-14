@@ -26,6 +26,7 @@ fn parses_click_type_and_highlight_box_from_recorded_fixture() {
         }]
     );
     assert_eq!(response.steps.len(), 2);
+    assert_eq!(response.steps[0].tool_name.as_deref(), Some("type_text_at"));
     assert_eq!(
         response.steps[0].action,
         DesktopAction::Click {
@@ -77,6 +78,7 @@ fn request_body_uses_inline_jpeg_and_includes_safety_acknowledgement() {
         },
         history: vec![ActionHistoryEntry {
             call_id: Some("call_send_1".into()),
+            tool_name: Some("click_at".into()),
             intent: "Click Send button".into(),
             status: ActionExecutionStatus::Executed,
             safety_acknowledged: true,
@@ -86,9 +88,16 @@ fn request_body_uses_inline_jpeg_and_includes_safety_acknowledgement() {
 
     let body = build_gemini_request_body(&request);
     let serialized = body.to_string();
-    assert!(serialized.contains("\"inlineData\""));
-    assert!(serialized.contains("\"image/jpeg\""));
-    assert!(serialized.contains("safety_acknowledgement=true"));
-    assert!(serialized.contains("\"annotate_screen\""));
+    for expected in [
+        "\"inlineData\"",
+        "\"image/jpeg\"",
+        "\"functionResponse\"",
+        "\"id\":\"call_send_1\"",
+        "\"name\":\"click_at\"",
+        "\"safety_acknowledgement\":true",
+        "\"annotate_screen\"",
+    ] {
+        assert!(serialized.contains(expected), "missing {expected}");
+    }
     assert!(!serialized.contains("fileUri"));
 }

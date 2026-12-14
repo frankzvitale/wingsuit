@@ -144,6 +144,7 @@ impl GeminiClient {
 }
 
 impl InferenceBackend for GeminiClient {
+    /// Executes one turn by driving [`Self::plan_turn_async`] from a dedicated non-Tokio thread.
     fn plan_turn(&mut self, request: &TurnRequest) -> Result<TurnResponse, PortError> {
         self.runtime.block_on(self.plan_turn_async(request))
     }
@@ -153,8 +154,13 @@ impl InferenceBackend for GeminiClient {
 pub fn build_gemini_request_body(request: &TurnRequest) -> Value {
     let encoded_frame = STANDARD.encode(&request.frame.encoded_bytes);
     let mut parts = vec![json!({
-        "text": format_user_prompt(&request.instruction, &request.history),
+        "text": format_user_instruction(&request.instruction, &request.history),
     })];
+    for entry in &request.history {
+        if let Some(part) = build_function_response_part(entry) {
+            parts.push(part);
+        }
+    }
     parts.push(json!({
         "inlineData": {
             "mimeType": request.frame.mime_type,
@@ -187,28 +193,49 @@ pub fn build_gemini_request_body(request: &TurnRequest) -> Value {
     })
 }
 
-fn format_user_prompt(instruction: &str, history: &[ActionHistoryEntry]) -> String {
+fn build_function_response_part(entry: &ActionHistoryEntry) -> Option<Value> {
+    let name = entry.tool_name.as_deref()?;
+    let status = execution_status_str(entry.status);
+    let mut response = json!({ "status": status });
+    if entry.safety_acknowledged
+        && let Some(obj) = response.as_object_mut()
+    {
+        obj.insert("safety_acknowledgement".into(), Value::Bool(true));
+    }
+
+    let mut fn_resp = json!({
+        "name": name,
+        "response": response,
+    });
+    if let Some(id) = &entry.call_id
+        && let Some(obj) = fn_resp.as_object_mut()
+    {
+        obj.insert("id".into(), Value::String(id.clone()));
+    }
+    Some(json!({ "functionResponse": fn_resp }))
+}
+
+fn format_user_instruction(instruction: &str, history: &[ActionHistoryEntry]) -> String {
     if history.is_empty() {
         return instruction.to_owned();
     }
 
     let mut summary = String::from("Recent local actions:\n");
     for entry in history {
-        let status = match entry.status {
-            ActionExecutionStatus::Executed => "executed",
-            ActionExecutionStatus::Previewed => "previewed_dry_run",
-            ActionExecutionStatus::Denied => "denied_by_user",
-        };
-        let ack = if entry.safety_acknowledged {
-            " (safety_acknowledgement=true)"
-        } else {
-            ""
-        };
-        let _ = writeln!(summary, "- [{status}] {}{ack}", entry.intent);
+        let status = execution_status_str(entry.status);
+        let _ = writeln!(summary, "- [{status}] {}", entry.intent);
     }
     summary.push_str("\nCurrent instruction: ");
     summary.push_str(instruction);
     summary
+}
+
+const fn execution_status_str(status: ActionExecutionStatus) -> &'static str {
+    match status {
+        ActionExecutionStatus::Executed => "executed",
+        ActionExecutionStatus::Previewed => "previewed_dry_run",
+        ActionExecutionStatus::Denied => "denied_by_user",
+    }
 }
 
 fn annotate_screen_declaration() -> Value {

@@ -119,6 +119,7 @@ fn rect(left: u16, top: u16, right: u16, bottom: u16) -> ViewportRect {
 fn click_step(at: ViewportPoint, intent: &str, safety: ProviderSafetyHint) -> ProposedStep {
     ProposedStep {
         call_id: Some("call_click_1".into()),
+        tool_name: Some("click_at".into()),
         action: DesktopAction::Click {
             at,
             button: MouseButton::Left,

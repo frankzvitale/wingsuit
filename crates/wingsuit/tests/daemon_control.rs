@@ -91,6 +91,7 @@ fn sample_click_response(safety: ProviderSafetyHint) -> TurnResponse {
     TurnResponse {
         steps: vec![ProposedStep {
             call_id: Some("call_e2e_1".into()),
+            tool_name: Some("click_at".into()),
             action: DesktopAction::Click {
                 at: ViewportPoint::new(400, 300).expect("valid point"),
                 button: MouseButton::Left,
@@ -196,4 +197,83 @@ async fn armed_daemon_confirms_and_aborts_over_unix_socket() {
 
     let _ = tx.send(());
     assert!(task.await.expect("join").is_ok());
+}
+
+struct BlockingInference {
+    started_tx: Option<oneshot::Sender<()>>,
+    release_rx: std::sync::mpsc::Receiver<()>,
+    response: TurnResponse,
+}
+
+impl InferenceBackend for BlockingInference {
+    fn plan_turn(&mut self, _request: &TurnRequest) -> Result<TurnResponse, PortError> {
+        if let Some(tx) = self.started_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.release_rx.recv();
+        Ok(self.response.clone())
+    }
+}
+
+#[tokio::test]
+async fn abort_interrupts_inflight_inference_turn_immediately() {
+    let socket = temp_socket_path("inflight-abort");
+    let actuator = SharedActuator::default();
+    let overlay = SharedOverlay::default();
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+    let mut daemon = DaemonServer::bind(
+        socket.clone(),
+        Session::new(ArmingMode::Armed, SafetyGate::standard()),
+        FakeCapture,
+        BlockingInference {
+            started_tx: Some(started_tx),
+            release_rx,
+            response: sample_click_response(ProviderSafetyHint::Regular),
+        },
+        actuator.clone(),
+        overlay,
+    )
+    .expect("bind daemon");
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let daemon_task = tokio::spawn(async move { daemon.serve_until(shutdown_rx).await });
+
+    let instruct_socket = socket.clone();
+    let instruct_task = tokio::spawn(async move {
+        send_control_request(
+            &instruct_socket,
+            &ControlRequest::Instruct {
+                instruction: "click the button".into(),
+            },
+        )
+        .await
+    });
+
+    started_rx.await.expect("inference started");
+
+    // Abort must reply immediately even while `BlockingInference::plan_turn` is still blocked.
+    let abort_reply = send_control_request(
+        &socket,
+        &ControlRequest::Abort {
+            reason: Some("Super+Escape".into()),
+        },
+    )
+    .await
+    .expect("abort reply");
+    assert!(abort_reply.ok);
+    assert_eq!(abort_reply.state, "paused_by_takeover");
+
+    // Releasing the blocked inference turn must yield zero OS clicks because takeover was tripped.
+    let _ = release_tx.send(());
+    let instruct_reply = instruct_task
+        .await
+        .expect("instruct join")
+        .expect("instruct reply");
+    assert_eq!(instruct_reply.state, "paused_by_takeover");
+    assert!(actuator.executed.lock().expect("lock").is_empty());
+
+    let _ = shutdown_tx.send(());
+    assert!(daemon_task.await.expect("daemon join").is_ok());
 }

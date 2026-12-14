@@ -5,7 +5,7 @@
 
 use font8x8::{BASIC_FONTS, UnicodeFonts};
 use tiny_skia::{Color, Paint, PathBuilder, PixmapMut, Rect, Stroke, Transform};
-use wingsuit_core::{Annotation, ViewportPoint, ViewportRect};
+use wingsuit_core::{Annotation, PortError, ViewportPoint, ViewportRect};
 
 const GLYPH_SIZE: u32 = 8;
 const GLYPH_SCALE: u32 = 2;
@@ -23,29 +23,33 @@ pub enum ShmPixelFormat {
 
 /// Clears `buffer` to transparent and renders all `annotations` for a `width x height` surface.
 ///
-/// Returns `false` if `width == 0`, `height == 0`, or `buffer.len() < width * height * 4`.
+/// # Errors
+///
+/// Returns [`PortError`] if `width == 0`, `height == 0`, or `buffer.len() < width * height * 4`.
 pub fn render_annotations(
     buffer: &mut [u8],
     width: u32,
     height: u32,
     annotations: &[Annotation],
     format: ShmPixelFormat,
-) -> bool {
+) -> Result<(), PortError> {
     let expected_len = (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(4);
     if expected_len == 0 || buffer.len() < expected_len {
-        return false;
+        return Err(PortError::new(
+            "overlay",
+            "overlay buffer too small for surface dimensions",
+        ));
     }
 
-    let Some(frame_buf) = buffer.get_mut(..expected_len) else {
-        return false;
-    };
+    let frame_buf = buffer
+        .get_mut(..expected_len)
+        .ok_or_else(|| PortError::new("overlay", "overlay buffer slice out of bounds"))?;
     frame_buf.fill(0);
 
-    let Some(mut pixmap) = PixmapMut::from_bytes(frame_buf, width, height) else {
-        return false;
-    };
+    let mut pixmap = PixmapMut::from_bytes(frame_buf, width, height)
+        .ok_or_else(|| PortError::new("overlay", "failed to wrap wl_shm buffer as pixmap"))?;
 
     for annotation in annotations {
         draw_annotation(&mut pixmap, width, height, annotation);
@@ -54,7 +58,7 @@ pub fn render_annotations(
     if format == ShmPixelFormat::Argb8888 {
         swizzle_rgba_to_bgra(frame_buf);
     }
-    true
+    Ok(())
 }
 
 /// Swaps the red and blue bytes of every 4-byte pixel in place (`RGBA` <-> `BGRA`).
@@ -323,13 +327,7 @@ mod tests {
     #[test]
     fn empty_annotations_leave_buffer_fully_transparent() {
         let mut buf = vec![255u8; 64 * 64 * 4];
-        assert!(render_annotations(
-            &mut buf,
-            64,
-            64,
-            &[],
-            ShmPixelFormat::Abgr8888
-        ));
+        assert!(render_annotations(&mut buf, 64, 64, &[], ShmPixelFormat::Abgr8888).is_ok());
         assert!(buf.iter().all(|&b| b == 0));
     }
 
@@ -346,13 +344,9 @@ mod tests {
             },
         ];
 
-        assert!(render_annotations(
-            &mut buf,
-            320,
-            200,
-            &annotations,
-            ShmPixelFormat::Abgr8888,
-        ));
+        assert!(
+            render_annotations(&mut buf, 320, 200, &annotations, ShmPixelFormat::Abgr8888).is_ok()
+        );
         let non_transparent = buf.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count();
         assert!(non_transparent > 100);
     }

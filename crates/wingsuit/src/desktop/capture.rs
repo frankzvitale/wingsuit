@@ -1,7 +1,7 @@
 //! Wayland `xdg-desktop-portal` `ScreenCast` + PipeWire capture adapter (`SPA_DATA_MemFd`).
 //!
-//! Streams raw compositor frames strictly in RAM, extracts `SPA_META_Cursor` and
-//! `SPA_META_VideoDamage`, encodes JPEG in memory, and keeps at most one buffered frame.
+//! Keeps at most one reusable raw compositor frame strictly in RAM and encodes JPEG lazily
+//! only when [`ScreenCapture::next_frame`] is requested, avoiding per-vblank CPU overhead.
 
 use std::io::Cursor;
 use std::os::fd::OwnedFd;
@@ -25,12 +25,11 @@ use pw::spa::param::format::{MediaSubtype, MediaType};
 use pw::spa::param::format_utils::parse_format;
 use pw::spa::param::video::{VideoFormat, VideoInfoRaw};
 use pw::spa::pod::serialize::PodSerializer;
-use pw::spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value, ValueArray};
+use pw::spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value};
 use pw::spa::sys as spa_sys;
 use pw::spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Id, Rectangle};
 use pw::stream::{Stream, StreamBox, StreamFlags};
-use tokio::runtime::Handle;
-use tracing::{instrument, warn};
+use tracing::instrument;
 use wingsuit_core::{Frame, PortError, ScreenCapture, ViewportPoint, ViewportRect};
 
 use crate::desktop::frame_encode::{
@@ -39,9 +38,21 @@ use crate::desktop::frame_encode::{
 
 const FRAME_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+struct RawFrame {
+    width: u32,
+    height: u32,
+    stride: usize,
+    pixel_format: RawPixelFormat,
+    timestamp_ms: u64,
+    bytes: Vec<u8>,
+    cursor: Option<ViewportPoint>,
+    damage: Vec<ViewportRect>,
+}
+
 #[derive(Default)]
 struct FrameSlot {
-    latest: Option<Frame>,
+    raw: Option<RawFrame>,
+    fresh: bool,
     closed: bool,
     error: Option<String>,
 }
@@ -91,15 +102,15 @@ impl Drop for WaylandScreenCapture {
 }
 
 impl WaylandScreenCapture {
-    /// Opens an `xdg-desktop-portal` `ScreenCast` session and starts a PipeWire capture thread.
+    /// Opens an `xdg-desktop-portal` `ScreenCast` session asynchronously and starts the PipeWire thread.
     ///
     /// # Errors
     ///
     /// Returns [`PortError`] if portal negotiation fails, the user cancels selection,
     /// or the PipeWire worker thread cannot start.
     #[instrument(skip_all)]
-    pub fn connect(runtime: &Handle) -> Result<Self, PortError> {
-        let (portal_session, node_id, pw_fd) = runtime.block_on(open_portal_screencast())?;
+    pub async fn connect() -> Result<Self, PortError> {
+        let (portal_session, node_id, pw_fd) = open_portal_screencast().await?;
         let slot = Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
 
@@ -131,7 +142,7 @@ impl ScreenCapture for WaylandScreenCapture {
             .map_err(|_| PortError::new("capture", "frame slot lock poisoned"))?;
 
         let deadline = Instant::now() + FRAME_WAIT_TIMEOUT;
-        while guard.latest.is_none() && !guard.closed {
+        while !guard.fresh && !guard.closed {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(PortError::new(
@@ -143,7 +154,7 @@ impl ScreenCapture for WaylandScreenCapture {
                 .wait_timeout(guard, remaining)
                 .map_err(|_| PortError::new("capture", "frame slot condvar poisoned"))?;
             guard = next_guard;
-            if wait_res.timed_out() && guard.latest.is_none() {
+            if wait_res.timed_out() && !guard.fresh {
                 return Err(PortError::new(
                     "capture",
                     "timed out waiting for PipeWire desktop frame",
@@ -151,7 +162,25 @@ impl ScreenCapture for WaylandScreenCapture {
             }
         }
 
-        if let Some(frame) = guard.latest.take() {
+        if let Some(raw) = guard.raw.as_ref().filter(|_| guard.fresh) {
+            let encoded_bytes = encode_frame_jpeg(
+                &raw.bytes,
+                raw.width,
+                raw.height,
+                raw.stride,
+                raw.pixel_format,
+                DEFAULT_JPEG_QUALITY,
+            )?;
+            let frame = Frame {
+                width: raw.width,
+                height: raw.height,
+                timestamp_ms: raw.timestamp_ms,
+                encoded_bytes,
+                mime_type: "image/jpeg".into(),
+                cursor: raw.cursor,
+                damage: raw.damage.clone(),
+            };
+            guard.fresh = false;
             return Ok(frame);
         }
 
@@ -314,34 +343,8 @@ fn on_process_frame(
         return;
     };
 
-    let encoded_bytes = match encode_frame_jpeg(
-        raw,
-        state.width,
-        state.height,
-        stride,
-        state.pixel_format,
-        DEFAULT_JPEG_QUALITY,
-    ) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            warn!(error = %err, "dropping PipeWire frame that failed JPEG encode");
-            return;
-        }
-    };
-
     let timestamp_ms = u64::try_from(state.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-    publish_frame(
-        slot,
-        Frame {
-            width: state.width,
-            height: state.height,
-            timestamp_ms,
-            encoded_bytes,
-            mime_type: "image/jpeg".into(),
-            cursor,
-            damage,
-        },
-    );
+    publish_raw_frame(slot, state, raw, stride, timestamp_ms, cursor, damage);
 }
 
 fn extract_raw_slice<'a>(
@@ -467,14 +470,22 @@ fn build_video_format_pod() -> Result<Vec<u8>, PortError> {
 }
 
 fn build_negotiation_pods() -> Result<Vec<Vec<u8>>, PortError> {
-    let mem_types = (1i32 << spa_sys::SPA_DATA_MemFd) | (1i32 << spa_sys::SPA_DATA_MemPtr);
+    let mem_fd = 1i32 << spa_sys::SPA_DATA_MemFd;
+    let mem_ptr = 1i32 << spa_sys::SPA_DATA_MemPtr;
+    let mem_types = mem_fd | mem_ptr;
     let buffers_pod = serialize_pod(&Value::Object(Object {
         type_: spa_sys::SPA_TYPE_OBJECT_ParamBuffers,
         id: spa_sys::SPA_PARAM_Buffers,
         properties: vec![Property {
             key: spa_sys::SPA_PARAM_BUFFERS_dataType,
             flags: PropertyFlags::empty(),
-            value: Value::Int(mem_types),
+            value: Value::Choice(ChoiceValue::Int(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Flags {
+                    default: mem_types,
+                    flags: vec![mem_fd, mem_ptr],
+                },
+            ))),
         }],
     }))?;
 
@@ -514,7 +525,14 @@ fn build_negotiation_pods() -> Result<Vec<Vec<u8>>, PortError> {
             Property {
                 key: spa_sys::SPA_PARAM_META_size,
                 flags: PropertyFlags::empty(),
-                value: Value::ValueArray(ValueArray::Int(vec![256])),
+                value: Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Range {
+                        default: 16_384,
+                        min: 64,
+                        max: 65_536,
+                    },
+                ))),
             },
         ],
     }))?;
@@ -529,12 +547,43 @@ fn serialize_pod(value: &Value) -> Result<Vec<u8>, PortError> {
     Ok(cursor.into_inner())
 }
 
-fn publish_frame(slot: &Arc<(Mutex<FrameSlot>, Condvar)>, frame: Frame) {
+fn publish_raw_frame(
+    slot: &Arc<(Mutex<FrameSlot>, Condvar)>,
+    state: &StreamFormatState,
+    raw: &[u8],
+    stride: usize,
+    timestamp_ms: u64,
+    cursor: Option<ViewportPoint>,
+    damage: Vec<ViewportRect>,
+) {
     let (lock, cvar) = &**slot;
-    if let Ok(mut guard) = lock.lock() {
-        guard.latest = Some(frame);
-        cvar.notify_all();
+    let Ok(mut guard) = lock.lock() else {
+        return;
+    };
+    if let Some(existing) = guard.raw.as_mut() {
+        existing.width = state.width;
+        existing.height = state.height;
+        existing.stride = stride;
+        existing.pixel_format = state.pixel_format;
+        existing.timestamp_ms = timestamp_ms;
+        existing.bytes.clear();
+        existing.bytes.extend_from_slice(raw);
+        existing.cursor = cursor;
+        existing.damage = damage;
+    } else {
+        guard.raw = Some(RawFrame {
+            width: state.width,
+            height: state.height,
+            stride,
+            pixel_format: state.pixel_format,
+            timestamp_ms,
+            bytes: raw.to_vec(),
+            cursor,
+            damage,
+        });
     }
+    guard.fresh = true;
+    cvar.notify_all();
 }
 
 fn publish_error(slot: &Arc<(Mutex<FrameSlot>, Condvar)>, message: String) {

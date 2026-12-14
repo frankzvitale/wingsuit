@@ -14,6 +14,27 @@ use crate::viewport::ViewportPoint;
 /// Maximum number of ephemeral action summaries retained in local RAM history.
 pub const MAX_HISTORY_ENTRIES: usize = 16;
 
+/// Typed lifecycle phase of a [`Session`] without carrying pending payload details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionPhase {
+    Idle,
+    Active,
+    AwaitingConfirmation,
+    PausedByTakeover,
+}
+
+impl SessionPhase {
+    /// Stable lowercase identifier for wire serialization and CLI status output.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Active => "active",
+            Self::AwaitingConfirmation => "awaiting_confirmation",
+            Self::PausedByTakeover => "paused_by_takeover",
+        }
+    }
+}
+
 /// Lifecycle state of a Wingsuit [`Session`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionState {
@@ -33,25 +54,10 @@ pub enum SessionOutcome {
     PausedByTakeover { reason: String },
 }
 
-/// High-level control commands accepted from the CLI or local UNIX control socket.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ControlCommand {
-    /// Immediately halt actuation and transition into `PausedByTakeover`.
-    Abort { reason: String },
-    /// Approve a pending `AwaitingConfirmation` step.
-    Confirm,
-    /// Reject a pending `AwaitingConfirmation` step.
-    Deny,
-    /// Resume from `PausedByTakeover` back to `Idle`.
-    Resume,
-    /// Query current session status snapshot.
-    Status,
-}
-
 /// Read-only status summary exposed to CLI/socket callers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSnapshot {
-    pub state_label: &'static str,
+    pub phase: SessionPhase,
     pub arming_mode: ArmingMode,
     pub pending_confirmation: Option<String>,
     pub pause_reason: Option<String>,
@@ -91,32 +97,32 @@ impl Session {
         self.arming_mode = mode;
     }
 
-    /// Returns a serializable snapshot of the current session state.
+    /// Returns a typed snapshot of the current session state.
     pub fn snapshot(&self) -> SessionSnapshot {
         match &self.state {
             SessionState::Idle => SessionSnapshot {
-                state_label: "idle",
+                phase: SessionPhase::Idle,
                 arming_mode: self.arming_mode,
                 pending_confirmation: None,
                 pause_reason: None,
                 history_len: self.history.len(),
             },
             SessionState::Active => SessionSnapshot {
-                state_label: "active",
+                phase: SessionPhase::Active,
                 arming_mode: self.arming_mode,
                 pending_confirmation: None,
                 pause_reason: None,
                 history_len: self.history.len(),
             },
             SessionState::AwaitingConfirmation { reason, .. } => SessionSnapshot {
-                state_label: "awaiting_confirmation",
+                phase: SessionPhase::AwaitingConfirmation,
                 arming_mode: self.arming_mode,
                 pending_confirmation: Some(reason.clone()),
                 pause_reason: None,
                 history_len: self.history.len(),
             },
             SessionState::PausedByTakeover { reason } => SessionSnapshot {
-                state_label: "paused_by_takeover",
+                phase: SessionPhase::PausedByTakeover,
                 arming_mode: self.arming_mode,
                 pending_confirmation: None,
                 pause_reason: Some(reason.clone()),
@@ -175,6 +181,9 @@ impl Session {
 
     /// Executes one capture -> takeover check -> inference -> safety -> overlay/actuation cycle.
     ///
+    /// Uses `now_ms` at actuation time so the cursor-drift settle window begins when OS input is
+    /// actually dispatched rather than before inference latency.
+    ///
     /// # Errors
     ///
     /// Returns [`PortError`] if capture, inference, overlay rendering, or actuation fails.
@@ -185,6 +194,37 @@ impl Session {
         inference: &mut impl InferenceBackend,
         actuator: &mut impl InputActuator,
         overlay: &mut impl OverlaySurface,
+    ) -> Result<SessionOutcome, PortError> {
+        self.run_instruction_with_hooks(
+            instruction,
+            capture,
+            inference,
+            actuator,
+            overlay,
+            || None,
+            |frame_ts| frame_ts,
+        )
+    }
+
+    /// Executes one turn while polling `check_takeover` between inference and every action step,
+    /// and stamping pointer injections via `clock_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if capture, inference, overlay rendering, or actuation fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "keeps pure core decoupled from clocks and async abort atomics"
+    )]
+    pub fn run_instruction_with_hooks(
+        &mut self,
+        instruction: impl Into<String>,
+        capture: &mut impl ScreenCapture,
+        inference: &mut impl InferenceBackend,
+        actuator: &mut impl InputActuator,
+        overlay: &mut impl OverlaySurface,
+        mut check_takeover: impl FnMut() -> Option<String>,
+        mut clock_ms: impl FnMut(u64) -> u64,
     ) -> Result<SessionOutcome, PortError> {
         if let SessionState::PausedByTakeover { reason } = &self.state {
             return Ok(SessionOutcome::PausedByTakeover {
@@ -222,17 +262,21 @@ impl Session {
             &mut annotations,
             actuator,
             overlay,
+            &mut check_takeover,
+            &mut clock_ms,
         )
     }
 
-    /// Resolves a pending [`SessionState::AwaitingConfirmation`] prompt.
+    /// Resolves a pending [`SessionState::AwaitingConfirmation`] prompt, recording any pointer
+    /// injection at `now_ms` for cursor-drift takeover tracking.
     ///
     /// # Errors
     ///
     /// Returns [`PortError`] if actuation or overlay update fails.
-    pub fn confirm_pending(
+    pub fn confirm_pending_at(
         &mut self,
         approved: bool,
+        now_ms: u64,
         actuator: &mut impl InputActuator,
         overlay: &mut impl OverlaySurface,
     ) -> Result<SessionOutcome, PortError> {
@@ -250,14 +294,32 @@ impl Session {
         if !approved {
             self.push_history(&step, ActionExecutionStatus::Denied, false);
             overlay.render(&[Annotation::TextBanner {
-                text: format!("Cancelled: {reason}"),
+                text: format!("Denied: {reason}"),
             }])?;
             return Ok(SessionOutcome::Blocked { reason });
         }
 
-        self.dispatch_confirmed(&step, provider_requested, actuator, overlay)
+        self.dispatch_confirmed(&step, provider_requested, now_ms, actuator, overlay)
     }
 
+    /// Convenience wrapper around [`Self::confirm_pending_at`] using timestamp `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if actuation or overlay update fails.
+    pub fn confirm_pending(
+        &mut self,
+        approved: bool,
+        actuator: &mut impl InputActuator,
+        overlay: &mut impl OverlaySurface,
+    ) -> Result<SessionOutcome, PortError> {
+        self.confirm_pending_at(approved, 0, actuator, overlay)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal step dispatcher forwards injected hooks without allocating a context"
+    )]
     fn process_steps(
         &mut self,
         steps: Vec<ProposedStep>,
@@ -265,10 +327,17 @@ impl Session {
         annotations: &mut Vec<Annotation>,
         actuator: &mut impl InputActuator,
         overlay: &mut impl OverlaySurface,
+        check_takeover: &mut impl FnMut() -> Option<String>,
+        clock_ms: &mut impl FnMut(u64) -> u64,
     ) -> Result<SessionOutcome, PortError> {
         let mut count = 0usize;
 
         for step in steps {
+            if let Some(reason) = check_takeover() {
+                self.trigger_takeover(reason.clone(), overlay)?;
+                return Ok(SessionOutcome::PausedByTakeover { reason });
+            }
+
             match self.safety_gate.evaluate(&step) {
                 SafetyVerdict::Block { reason } => {
                     annotations.push(Annotation::TextBanner {
@@ -288,7 +357,8 @@ impl Session {
                     return Ok(SessionOutcome::AwaitingConfirmation { reason });
                 }
                 SafetyVerdict::Allow => {
-                    self.dispatch_allowed(&step, frame_ts, annotations, actuator)?;
+                    let now_ms = clock_ms(frame_ts);
+                    self.dispatch_allowed(&step, now_ms, annotations, actuator)?;
                     count += 1;
                 }
             }
@@ -306,7 +376,7 @@ impl Session {
     fn dispatch_allowed(
         &mut self,
         step: &ProposedStep,
-        frame_ts: u64,
+        now_ms: u64,
         annotations: &mut Vec<Annotation>,
         actuator: &mut impl InputActuator,
     ) -> Result<(), PortError> {
@@ -318,7 +388,7 @@ impl Session {
             }
             ArmingMode::Armed => {
                 if let Some(target) = action_anchor(&step.action) {
-                    self.takeover.record_injection(target, frame_ts);
+                    self.takeover.record_injection(target, now_ms);
                 }
                 actuator.execute(&step.action)?;
                 self.push_history(step, ActionExecutionStatus::Executed, false);
@@ -331,6 +401,7 @@ impl Session {
         &mut self,
         step: &ProposedStep,
         provider_requested: bool,
+        now_ms: u64,
         actuator: &mut impl InputActuator,
         overlay: &mut impl OverlaySurface,
     ) -> Result<SessionOutcome, PortError> {
@@ -341,6 +412,9 @@ impl Session {
                 Ok(SessionOutcome::Previewed { count: 1 })
             }
             ArmingMode::Armed => {
+                if let Some(target) = action_anchor(&step.action) {
+                    self.takeover.record_injection(target, now_ms);
+                }
                 actuator.execute(&step.action)?;
                 self.push_history(step, ActionExecutionStatus::Executed, provider_requested);
                 overlay.clear()?;
@@ -360,6 +434,7 @@ impl Session {
         }
         self.history.push_back(ActionHistoryEntry {
             call_id: step.call_id.clone(),
+            tool_name: step.tool_name.clone(),
             intent: step.intent.clone(),
             status,
             safety_acknowledged,
