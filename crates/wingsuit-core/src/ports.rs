@@ -8,11 +8,14 @@ use crate::viewport::{ViewportPoint, ViewportRect};
 /// Error surfaced across an adapter seam.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortError {
+    /// Subsystem label identifying which adapter failed.
     pub context: &'static str,
+    /// Human-readable error summary (must not contain raw user media or secrets).
     pub message: String,
 }
 
 impl PortError {
+    /// Creates a typed adapter error scoped to `context`.
     pub fn new(context: &'static str, message: impl Into<String>) -> Self {
         Self {
             context,
@@ -30,13 +33,20 @@ impl fmt::Display for PortError {
 impl std::error::Error for PortError {}
 
 /// Single captured desktop frame held strictly in RAM (never persisted to disk by default).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// [`fmt::Debug`] intentionally redacts [`Self::encoded_bytes`] to its byte length so raw
+/// desktop pixels can never leak into logs or error diagnostics.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Frame {
+    /// Frame width in physical pixels.
     pub width: u32,
+    /// Frame height in physical pixels.
     pub height: u32,
+    /// Monotonic capture timestamp in milliseconds.
     pub timestamp_ms: u64,
     /// Compressed frame bytes (e.g., JPEG) ready for inference transport.
     pub encoded_bytes: Vec<u8>,
+    /// MIME type of [`Self::encoded_bytes`].
     pub mime_type: String,
     /// Out-of-band cursor position when the compositor supplies `SPA_META_Cursor`.
     pub cursor: Option<ViewportPoint>,
@@ -44,20 +54,53 @@ pub struct Frame {
     pub damage: Vec<ViewportRect>,
 }
 
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Frame")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("timestamp_ms", &self.timestamp_ms)
+            .field("encoded_bytes_len", &self.encoded_bytes.len())
+            .field("mime_type", &self.mime_type)
+            .field("cursor", &self.cursor)
+            .field("damage_count", &self.damage.len())
+            .finish()
+    }
+}
+
 /// Request sent to an [`InferenceBackend`] for one planning turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// [`fmt::Debug`] intentionally redacts [`Self::instruction`] to its byte length so spoken
+/// or typed user instructions never leak into diagnostic logs.
+#[derive(Clone, PartialEq, Eq)]
 pub struct TurnRequest {
+    /// User goal for this turn.
     pub instruction: String,
+    /// Captured desktop frame accompanying the instruction.
     pub frame: Frame,
     /// Must stay `false` on cloud APIs to prevent server-side conversation persistence.
     pub store_remote: bool,
 }
 
+impl fmt::Debug for TurnRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurnRequest")
+            .field("instruction", &"<redacted>")
+            .field("instruction_len", &self.instruction.len())
+            .field("frame", &self.frame)
+            .field("store_remote", &self.store_remote)
+            .finish()
+    }
+}
+
 /// Structured output from one [`InferenceBackend`] turn.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TurnResponse {
+    /// Ordered proposed desktop actions for the session to gate and execute.
     pub steps: Vec<ProposedStep>,
+    /// Model-driven visual primitives to render on the overlay.
     pub annotations: Vec<Annotation>,
+    /// Optional short status message displayed on the overlay banner.
     pub message: Option<String>,
 }
 
@@ -116,4 +159,33 @@ pub trait InferenceBackend {
     ///
     /// Returns [`PortError`] on transport, authentication, or schema failure.
     fn plan_turn(&mut self, request: &TurnRequest) -> Result<TurnResponse, PortError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_raw_frame_bytes_and_instruction_text() {
+        let secret_bytes = b"RAW_SECRET_PIXELS_12345".to_vec();
+        let request = TurnRequest {
+            instruction: "transfer funds to secret account".into(),
+            frame: Frame {
+                width: 1920,
+                height: 1080,
+                timestamp_ms: 99,
+                encoded_bytes: secret_bytes,
+                mime_type: "image/jpeg".into(),
+                cursor: None,
+                damage: vec![],
+            },
+            store_remote: false,
+        };
+
+        let debug_output = format!("{request:?}");
+        assert!(!debug_output.contains("transfer funds"));
+        assert!(!debug_output.contains("RAW_SECRET_PIXELS"));
+        assert!(debug_output.contains("encoded_bytes_len: 23"));
+        assert!(debug_output.contains("<redacted>"));
+    }
 }

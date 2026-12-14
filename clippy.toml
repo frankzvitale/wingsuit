@@ -1,3 +1,16 @@
-# Enforce Rust cyclomatic/cognitive complexity ceiling across the workspace.
+# Enforce Rust cognitive complexity ceiling and hard boundaries across the workspace.
 cognitive-complexity-threshold = 8
 doc-valid-idents = ["NixOS", "OpenAI", "PipeWire", "TypeSafe", ".."]
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-print-in-tests = true
+
+disallowed-methods = [
+  { path = "std::fs::write", reason = "Zero disk persistence of user media; justify any config file write with #[expect(clippy::disallowed_methods, reason = \"...\")]." },
+  { path = "std::fs::File::create", reason = "Zero disk persistence of user media; justify any config file write with #[expect(clippy::disallowed_methods, reason = \"...\")]." },
+  { path = "std::fs::File::create_new", reason = "Zero disk persistence of user media; justify any config file write with #[expect(clippy::disallowed_methods, reason = \"...\")]." },
+  { path = "std::fs::OpenOptions::new", reason = "Zero disk persistence of user media; justify any config file write with #[expect(clippy::disallowed_methods, reason = \"...\")]." },
+]

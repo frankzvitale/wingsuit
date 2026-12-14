@@ -103,12 +103,14 @@ impl FakeRig {
     }
 }
 
+#[expect(clippy::expect_used, reason = "test fixture helper for valid points")]
 fn point(x: u16, y: u16) -> ViewportPoint {
-    ViewportPoint::new(x, y).unwrap_or_else(|err| panic!("valid point: {err}"))
+    ViewportPoint::new(x, y).expect("valid test point")
 }
 
+#[expect(clippy::expect_used, reason = "test fixture helper for valid rects")]
 fn rect(left: u16, top: u16, right: u16, bottom: u16) -> ViewportRect {
-    ViewportRect::new(left, top, right, bottom).unwrap_or_else(|err| panic!("valid rect: {err}"))
+    ViewportRect::new(left, top, right, bottom).expect("valid test rect")
 }
 
 fn click_step(at: ViewportPoint, intent: &str, safety: ProviderSafetyHint) -> ProposedStep {

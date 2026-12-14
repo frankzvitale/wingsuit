@@ -1,9 +1,16 @@
 //! Wingsuit CLI entrypoint.
 
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI entrypoint writes user-facing status and usage output"
+)]
+
 use std::env;
 use std::process::ExitCode;
 
 use wingsuit::cuda_compiled;
+use wingsuit_core::ArmingMode;
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
@@ -19,8 +26,9 @@ fn main() -> ExitCode {
         }
         Some("status") => {
             let accel = if cuda_compiled() { "cuda" } else { "cpu" };
+            let mode = ArmingMode::default();
             println!(
-                "wingsuit {} (acceleration={accel})",
+                "wingsuit {} (acceleration={accel}, default_mode={mode:?})",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
