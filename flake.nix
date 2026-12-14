@@ -3,6 +3,7 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    crane.url = "github:ipetkov/crane";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -13,6 +14,7 @@
     {
       self,
       nixpkgs,
+      crane,
       rust-overlay,
     }:
     let
@@ -32,77 +34,126 @@
           config = lib.optionalAttrs allowUnfree { allowUnfree = true; };
         };
 
-      mkWingsuit =
-        {
-          pkgs,
-          cudaSupport ? false,
-        }:
+      mkCrane =
+        pkgs:
         let
           rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-          rustPlatform = pkgs.makeRustPlatform {
-            cargo = rustToolchain;
-            rustc = rustToolchain;
-          };
-        in
-        rustPlatform.buildRustPackage {
-          pname = if cudaSupport then "wingsuit-cuda" else "wingsuit";
-          version = workspaceVersion;
-
+          craneLib = (crane.mkLib pkgs).overrideToolchain (_: rustToolchain);
           src = lib.fileset.toSource {
             root = ./.;
             fileset = lib.fileset.unions [
               ./.config
               ./Cargo.toml
               ./Cargo.lock
+              ./clippy.toml
               ./crates
             ];
           };
-
-          cargoLock.lockFile = ./Cargo.lock;
-
-          cargoBuildFlags = [
-            "-p"
-            "wingsuit"
-          ];
-          cargoTestFlags = [ "--workspace" ];
-          buildFeatures = lib.optionals cudaSupport [ "cuda" ];
-
-          meta = {
-            description = "Low-latency desktop control and overlay daemon for Wayland Linux";
-            license = lib.licenses.mit;
-            mainProgram = "wingsuit";
-            platforms = lib.platforms.linux;
+        in
+        {
+          inherit craneLib;
+          commonArgs = {
+            inherit src;
+            version = workspaceVersion;
+            strictDeps = true;
+            nativeBuildInputs = [
+              pkgs.pkg-config
+              pkgs.rustPlatform.bindgenHook
+            ];
+            buildInputs = [
+              pkgs.pipewire
+              pkgs.libxkbcommon
+            ];
           };
+        };
+
+      mkPackageSet =
+        {
+          pkgs,
+          cudaSupport ? false,
+        }:
+        let
+          craneCtx = mkCrane pkgs;
+          pname = if cudaSupport then "wingsuit-cuda" else "wingsuit";
+          featureFlags = lib.optionalString cudaSupport " --features cuda";
+          args = craneCtx.commonArgs // {
+            inherit pname;
+            cargoExtraArgs = "-p wingsuit${featureFlags}";
+          };
+          cargoArtifacts = craneCtx.craneLib.buildDepsOnly args;
+          package = craneCtx.craneLib.buildPackage (
+            args
+            // {
+              inherit cargoArtifacts;
+              doCheck = false;
+              meta = {
+                description = "Low-latency desktop control and overlay daemon for Wayland Linux";
+                license = lib.licenses.mit;
+                mainProgram = "wingsuit";
+                platforms = lib.platforms.linux;
+              };
+            }
+          );
+        in
+        {
+          inherit (craneCtx) craneLib commonArgs;
+          inherit cargoArtifacts package;
         };
     in
     {
       packages = forAllSystems (
         system:
         let
-          pkgs = mkPkgs { inherit system; };
-          pkgsUnfree = mkPkgs {
-            inherit system;
-            allowUnfree = true;
+          cpu = mkPackageSet {
+            pkgs = mkPkgs { inherit system; };
+            cudaSupport = false;
+          };
+          cuda = mkPackageSet {
+            pkgs = mkPkgs {
+              inherit system;
+              allowUnfree = true;
+            };
+            cudaSupport = true;
           };
         in
         {
-          default = mkWingsuit {
-            inherit pkgs;
-            cudaSupport = false;
-          };
-          wingsuit = self.packages.${system}.default;
-          wingsuit-cuda = mkWingsuit {
-            pkgs = pkgsUnfree;
-            cudaSupport = true;
-          };
+          default = cpu.package;
+          wingsuit = cpu.package;
+          wingsuit-cuda = cuda.package;
         }
       );
 
       # Every check must be cheap or cached: docs/gate.md.
       # Keep the default Gate 100% free and CPU-only; build wingsuit-cuda explicitly.
-      checks = forAllSystems (system: {
-        wingsuit = self.packages.${system}.default;
-      });
+      checks = forAllSystems (
+        system:
+        let
+          cpu = mkPackageSet {
+            pkgs = mkPkgs { inherit system; };
+            cudaSupport = false;
+          };
+          workspaceArgs = cpu.commonArgs // {
+            pname = "wingsuit-workspace";
+            inherit (cpu) cargoArtifacts;
+          };
+        in
+        {
+          wingsuit = cpu.package;
+          wingsuit-clippy = cpu.craneLib.cargoClippy (
+            workspaceArgs
+            // {
+              cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
+            }
+          );
+          wingsuit-nextest = cpu.craneLib.cargoNextest (
+            workspaceArgs
+            // {
+              cargoNextestExtraArgs = "--workspace --profile ci";
+            }
+          );
+          wingsuit-doctest = cpu.craneLib.cargoDocTest workspaceArgs;
+        }
+      );
 
       # One installable for `nix-checks`; inside `checks` it would contain itself.
       lib.gate = forAllSystems (

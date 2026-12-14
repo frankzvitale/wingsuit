@@ -23,6 +23,7 @@ unreachable_pub = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+await_holding_lock = "deny"
 cognitive_complexity = "deny"
 disallowed_methods = "deny"
 disallowed_types = "deny"
@@ -38,3 +39,10 @@ todo = "warn"
 unimplemented = "deny"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
+
+[profile.release]
+lto = "thin"
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2

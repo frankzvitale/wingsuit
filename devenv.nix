@@ -11,6 +11,22 @@ let
   stablePkgs = inputs.nixpkgs-stable.legacyPackages.${pkgs.stdenv.hostPlatform.system};
   rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
 
+  # Sync native C libraries (`pipewire`, `libxkbcommon`, `libclang`) from flake.lock
+  # so `devenv shell` and `flake.nix` always compile against the exact same C ABI.
+  flakeLock = builtins.fromJSON (builtins.readFile ./flake.lock);
+  flakeNixpkgsNode = flakeLock.nodes.${flakeLock.nodes.${flakeLock.root}.inputs.nixpkgs};
+  buildPkgs = import (builtins.fetchTree flakeNixpkgsNode.locked).outPath {
+    system = pkgs.stdenv.hostPlatform.system;
+  };
+
+  pkgConfigPath = lib.makeSearchPath "lib/pkgconfig" [
+    buildPkgs.pipewire.dev
+    buildPkgs.libxkbcommon.dev
+  ];
+  libclangPath = "${buildPkgs.llvmPackages.libclang.lib}/lib";
+  clangResourceInclude = "${buildPkgs.llvmPackages.clang-unwrapped.lib}/lib/clang/${lib.versions.major buildPkgs.llvmPackages.clang-unwrapped.version}/include";
+  bindgenExtraClangArgs = "-isystem ${clangResourceInclude} -isystem ${buildPkgs.glibc.dev}/include";
+
   # A stale lock must not fail unrelated work, so check a lock only when it
   # differs from the merge-base with origin/master. Skip before origin/master exists.
   lockPolicyCheck = lockFile: policy: {
@@ -53,9 +69,12 @@ let
         rustToolchain
         pkgs.cargo-nextest
         pkgs.mold
-        pkgs.pkg-config
+        buildPkgs.pkg-config
       ]
     }:$PATH"
+    export PKG_CONFIG_PATH="${pkgConfigPath}''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    export LIBCLANG_PATH="${libclangPath}"
+    export BINDGEN_EXTRA_CLANG_ARGS="${bindgenExtraClangArgs}"
   '';
 in
 
@@ -210,20 +229,29 @@ in
     };
   };
 
-  packages = with pkgs; [
+  packages = [
+    buildPkgs.libxkbcommon
+    buildPkgs.pipewire
+    buildPkgs.pkg-config
+  ]
+  ++ (with pkgs; [
     cargo-deny
     cargo-nextest
     flake-checker
     git
     jq
     nixd
-    pkg-config
     prettier
     shfmt
     tombi
-  ];
+  ]);
 
-  env = lib.optionalAttrs config.devenv.isTesting {
+  env = {
+    PKG_CONFIG_PATH = pkgConfigPath;
+    LIBCLANG_PATH = libclangPath;
+    BINDGEN_EXTRA_CLANG_ARGS = bindgenExtraClangArgs;
+  }
+  // lib.optionalAttrs config.devenv.isTesting {
     TREEFMT_CI = "true";
   };
 
