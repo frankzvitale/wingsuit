@@ -1,0 +1,19 @@
+[package]
+name = "wingsuit"
+description = "Low-latency desktop control and overlay daemon for Wayland Linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Enables CUDA execution providers for local ML adapters (built via `.#wingsuit-cuda`).
+cuda = []
+
+[dependencies]
+wingsuit-core.workspace = true
+
+[lints]
+workspace = true

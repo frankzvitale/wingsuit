@@ -1,0 +1,3 @@
+# Enforce Rust cyclomatic/cognitive complexity ceiling across the workspace.
+cognitive-complexity-threshold = 8
+doc-valid-idents = ["NixOS", "OpenAI", "PipeWire", "TypeSafe", ".."]

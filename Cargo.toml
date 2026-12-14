@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/wingsuit-core",
+  "crates/wingsuit",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+repository = "https://github.com/frankzvitale/wingsuit"
+
+[workspace.dependencies]
+wingsuit-core = { path = "crates/wingsuit-core", version = "0.1.0" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cognitive_complexity = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "warn"
+unimplemented = "deny"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"

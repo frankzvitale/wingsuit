@@ -1,0 +1,24 @@
+.direnv/
+.devenv/
+.devenv.*/
+.devenv.flake.nix
+devenv.local.nix
+devenv.local.yaml
+.pre-commit-config.yaml
+/.prettierignore
+/.prettierrc.json
+/.yamllint
+/.rumdl.toml
+/tombi.toml
+/.editorconfig
+/.shellcheckrc
+.rumdl_cache/
+.claude/
+crash.log
+
+# Rust build outputs.
+/target/
+
+# Nix build output symlinks.
+result
+result-*
