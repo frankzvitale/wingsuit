@@ -204,12 +204,16 @@ in
       '';
     };
     rust-deny = {
-      description = "Check Cargo licenses, bans, and sources offline";
+      description = "Check Cargo licenses, bans, and sources (offline when cached)";
       exec = ''
         ${rustEnvironment}
         set -euo pipefail
         cd ${lib.escapeShellArg config.devenv.root}
-        ${lib.getExe pkgs.cargo-deny} --offline check bans licenses sources "$@"
+        if cargo metadata --offline --locked --format-version 1 >/dev/null 2>&1; then
+          ${lib.getExe pkgs.cargo-deny} --offline --locked check bans licenses sources "$@"
+        else
+          ${lib.getExe pkgs.cargo-deny} --locked check bans licenses sources "$@"
+        fi
       '';
     };
     nix-checks = {
@@ -309,7 +313,7 @@ in
       entry = lib.getExe config.scripts.rust-deny.scriptPackage;
       files = "(^|/)Cargo\\.(toml|lock)$|^deny\\.toml$";
       pass_filenames = false;
-      after = [ "treefmt" ];
+      after = [ "rust-lint" ];
     };
     nix-checks = {
       enable = true;
