@@ -16,6 +16,7 @@ repository = "https://github.com/frankzvitale/wingsuit"
 base64 = "0.23.1"
 font8x8 = "0.3.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["charset", "http2", "json", "rustls-no-provider"] }
+rustix = { version = "1.1.6", features = ["fs"] }
 rustls = { version = "0.23.36", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -25,7 +26,10 @@ tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 wayland-client = "0.31.15"
+wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 wingsuit-core = { path = "crates/wingsuit-core", version = "0.1.0" }
+xkbcommon = { version = "0.9.0", features = ["wayland"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
