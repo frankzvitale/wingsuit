@@ -75,6 +75,8 @@ pub enum Annotation {
 /// One proposed actuation step returned by an inference turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposedStep {
+    /// Optional provider tool-call identifier used to correlate action outcomes and safety acknowledgements.
+    pub call_id: Option<String>,
     pub action: DesktopAction,
     /// Short human-readable rationale explaining why the model chose this action.
     pub intent: String,

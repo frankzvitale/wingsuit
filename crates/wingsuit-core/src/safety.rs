@@ -130,6 +130,7 @@ mod tests {
         assert!(point.is_some());
         if let Some(at) = point {
             let blocked = ProposedStep {
+                call_id: None,
                 action: DesktopAction::Click {
                     at,
                     button: MouseButton::Left,
@@ -165,6 +166,7 @@ mod tests {
     fn destructive_shell_text_requires_confirmation() {
         let gate = SafetyGate::standard();
         let step = ProposedStep {
+            call_id: None,
             action: DesktopAction::TypeText {
                 text: "sudo rm -rf /tmp/test".into(),
                 press_enter: false,
