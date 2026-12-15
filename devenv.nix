@@ -22,6 +22,7 @@ let
   pkgConfigPath = lib.makeSearchPath "lib/pkgconfig" [
     buildPkgs.pipewire.dev
     buildPkgs.libxkbcommon.dev
+    buildPkgs.libglvnd.dev
   ];
   libclangPath = "${buildPkgs.llvmPackages.libclang.lib}/lib";
   clangResourceInclude = "${buildPkgs.llvmPackages.clang-unwrapped.lib}/lib/clang/${lib.versions.major buildPkgs.llvmPackages.clang-unwrapped.version}/include";
@@ -234,6 +235,7 @@ in
   };
 
   packages = [
+    buildPkgs.libglvnd
     buildPkgs.libxkbcommon
     buildPkgs.pipewire
     buildPkgs.pkg-config

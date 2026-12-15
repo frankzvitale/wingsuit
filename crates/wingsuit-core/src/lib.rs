@@ -3,6 +3,8 @@
 //! This crate intentionally has zero OS, Wayland, PipeWire, ML, or network dependencies
 //! so every safety invariant and session transition remains fast and deterministically testable.
 
+#![forbid(unsafe_code)]
+
 pub mod action;
 pub mod ports;
 pub mod safety;
