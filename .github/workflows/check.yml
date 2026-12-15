@@ -42,7 +42,7 @@ jobs:
           # Only expose the write token on master pushes; PRs stay strictly read-only.
           authToken: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && secrets.CACHIX_AUTH_TOKEN || '' }}
           skipPush: ${{ github.event_name != 'push' || github.ref != 'refs/heads/master' }}
-          # Skip raw source trees and crane's vendored crate closures to keep the 5 GB free cache lean.
-          pushFilter: "(-source$|cargo-src-|cargo-package-|vendor-(cargo-deps|registry))"
+          # Skip per-commit source trees and raw crate tarballs; keep unpacked cargo-package-* cached so PRs skip crates.io.
+          pushFilter: "(-source$|cargo-src-)"
       - name: Run devenv test
         run: nix run --inputs-from . nixpkgs#devenv -- test
