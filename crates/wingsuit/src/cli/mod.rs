@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::sync::oneshot;
-use wingsuit_core::{ArmingMode, DesktopAction, InputActuator, PortError, SafetyGate, Session};
+use wingsuit_core::{
+    ArmingMode, DesktopAction, InferenceBackend, InputActuator, PortError, SafetyGate, Session,
+    TurnRequest, TurnResponse,
+};
 
 use crate::cuda_compiled;
 use crate::daemon::{
@@ -19,7 +22,10 @@ use crate::daemon::{
     send_control_request,
 };
 use crate::desktop::{WaylandOverlay, WaylandScreenCapture, WaylandVirtualInput};
-use crate::inference::{GeminiClient, GeminiConfig, SecretKey, gemini::DEFAULT_GEMINI_MODEL};
+use crate::doctor::run_live_doctor;
+use crate::inference::{
+    DemoInference, GeminiClient, GeminiConfig, SecretKey, gemini::DEFAULT_GEMINI_MODEL,
+};
 
 /// Wingsuit — low-latency desktop control and overlay daemon for Wayland Linux.
 #[derive(Debug, Parser)]
@@ -46,6 +52,10 @@ pub enum Command {
         #[arg(long, conflicts_with = "dry_run")]
         armed: bool,
 
+        /// Use the offline scripted demo planner (no `GEMINI_API_KEY` or network calls).
+        #[arg(long)]
+        demo: bool,
+
         /// Optional initial instruction to run immediately once connected.
         #[arg(long)]
         instruction: Option<String>,
@@ -58,6 +68,8 @@ pub enum Command {
         #[arg(long)]
         no_overlay: bool,
     },
+    /// Inspect Wayland protocols, `ScreenCast` portal, Niri rules, and credentials (read-only).
+    Doctor,
     /// Immediately halt autonomous actuation via Takeover (bind to `Super+Escape` in Niri).
     Abort {
         /// Optional reason shown on the overlay banner.
@@ -96,25 +108,74 @@ impl InputActuator for LiveActuator {
     }
 }
 
+#[derive(Debug)]
+enum LiveInference {
+    Gemini(GeminiClient),
+    Demo(DemoInference),
+}
+
+impl InferenceBackend for LiveInference {
+    fn plan_turn(&mut self, request: &TurnRequest) -> Result<TurnResponse, PortError> {
+        match self {
+            Self::Gemini(inner) => inner.plan_turn(request),
+            Self::Demo(inner) => inner.plan_turn(request),
+        }
+    }
+}
+
+struct RunOptions {
+    socket: PathBuf,
+    armed: bool,
+    demo: bool,
+    initial_instruction: Option<String>,
+    model: String,
+    no_overlay: bool,
+}
+
 /// Executes a parsed [`Cli`] command and returns a user-facing status line on success.
 ///
 /// # Errors
 ///
-/// Returns [`PortError`] if daemon startup or control-socket delivery fails.
+/// Returns [`PortError`] if daemon startup, doctor checks, or control-socket delivery fails.
 pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
     let socket = cli.socket.unwrap_or_else(default_socket_path);
     match cli.command {
         None | Some(Command::Version) => Ok(format!("wingsuit {}", env!("CARGO_PKG_VERSION"))),
         Some(Command::Status) => query_status(&socket).await,
+        Some(Command::Doctor) => run_doctor_command().await,
         Some(Command::Run {
             dry_run: _,
             armed,
+            demo,
             instruction,
             model,
             no_overlay,
-        }) => run_live_daemon(socket, armed, instruction, model, no_overlay).await,
+        }) => {
+            run_live_daemon(RunOptions {
+                socket,
+                armed,
+                demo,
+                initial_instruction: instruction,
+                model,
+                no_overlay,
+            })
+            .await
+        }
         Some(cmd) => send_and_format(&socket, &into_control_request(cmd)).await,
     }
+}
+
+async fn run_doctor_command() -> Result<String, PortError> {
+    let report = run_live_doctor().await;
+    let formatted = report.format_plain();
+    if report.has_failures() {
+        println!("{formatted}");
+        return Err(PortError::new(
+            "doctor",
+            "one or more blocking checks failed",
+        ));
+    }
+    Ok(formatted)
 }
 
 fn into_control_request(cmd: Command) -> ControlRequest {
@@ -124,7 +185,9 @@ fn into_control_request(cmd: Command) -> ControlRequest {
         Command::Deny => ControlRequest::Deny,
         Command::Resume => ControlRequest::Resume,
         Command::Instruct { instruction } => ControlRequest::Instruct { instruction },
-        Command::Status | Command::Version | Command::Run { .. } => ControlRequest::Status,
+        Command::Doctor | Command::Status | Command::Version | Command::Run { .. } => {
+            ControlRequest::Status
+        }
     }
 }
 
@@ -158,44 +221,56 @@ fn format_reply(reply: &ControlReply) -> String {
     )
 }
 
-async fn run_live_daemon(
-    socket: PathBuf,
-    armed: bool,
-    initial_instruction: Option<String>,
+fn build_live_inference(
+    demo: bool,
     model: String,
-    no_overlay: bool,
-) -> Result<String, PortError> {
-    let runtime = tokio::runtime::Handle::current();
+    runtime: tokio::runtime::Handle,
+) -> Result<LiveInference, PortError> {
+    if demo {
+        return Ok(LiveInference::Demo(DemoInference::new()));
+    }
     let api_key = SecretKey::from_env_or_file("GEMINI_API_KEY", "GEMINI_API_KEY_FILE")?;
-    let inference = GeminiClient::new(
+    let client = GeminiClient::new(
         GeminiConfig {
             model,
             ..GeminiConfig::default()
         },
         api_key,
-        runtime.clone(),
+        runtime,
     )?;
+    Ok(LiveInference::Gemini(client))
+}
 
+async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
+    let runtime = tokio::runtime::Handle::current();
+    let inference = build_live_inference(options.demo, options.model, runtime.clone())?;
     let capture = WaylandScreenCapture::connect().await?;
-    let overlay = if no_overlay {
+    let overlay = if options.no_overlay {
         WaylandOverlay::noop()
     } else {
         WaylandOverlay::connect_or_noop()
     };
-    let actuator = if armed {
+    let actuator = if options.armed {
         LiveActuator::Armed(WaylandVirtualInput::connect(runtime)?)
     } else {
         LiveActuator::DryRun(DryRunNoopActuator)
     };
-    let arming = if armed {
+    let arming = if options.armed {
         ArmingMode::Armed
     } else {
         ArmingMode::DryRun
     };
 
     let session = Session::new(arming, SafetyGate::conservative());
-    let mut daemon = DaemonServer::bind(socket, session, capture, inference, actuator, overlay)?;
-    drive_daemon_interactive(&mut daemon, initial_instruction).await
+    let mut daemon = DaemonServer::bind(
+        options.socket,
+        session,
+        capture,
+        inference,
+        actuator,
+        overlay,
+    )?;
+    drive_daemon_interactive(&mut daemon, options.initial_instruction).await
 }
 
 async fn drive_daemon_interactive<C, I, A, O>(
