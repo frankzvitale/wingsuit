@@ -23,12 +23,65 @@ use crate::inference::secret::SecretKey;
 /// Default Google Generative Language API base URL.
 pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 
-/// Default Gemini model supporting desktop Computer Use.
-pub const DEFAULT_GEMINI_MODEL: &str = "gemini-4-hydrogen";
+/// Default Gemini model balancing sub-second latency and accurate `0..=999` GUI grounding.
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3-flash-preview";
 
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MAX_API_ERROR_CHARS: usize = 240;
+
+/// Reasoning depth sent via `generationConfig.thinkingConfig.thinkingLevel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkingLevel {
+    /// Zero/minimal reasoning tokens for lowest desktop control latency (Flash models).
+    Minimal,
+    /// Low reasoning depth (lowest level supported by `gemini-4-*` and `gemini-3.7/3.8-flash`).
+    Low,
+    /// Balanced reasoning depth.
+    Medium,
+    /// Deep reasoning depth (higher latency).
+    High,
+    /// Maximum reasoning depth (`gemini-4-*`).
+    XHigh,
+}
+
+impl ThinkingLevel {
+    /// Returns the wire string accepted by Gemini's `thinkingLevel` field.
+    pub const fn as_api_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
+}
+
+/// Tool schema mode used with Gemini `generateContent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GeminiToolMode {
+    /// Declare desktop action tools directly via `functionDeclarations` (~1s with Flash + minimal thinking).
+    #[default]
+    DirectFunctions,
+    /// Use Google's built-in server-side `computerUse` tool alongside `annotate_screen`.
+    ComputerUse,
+}
+
+/// Selects the fastest supported [`ThinkingLevel`] for a given Gemini model slug.
+pub fn default_thinking_level_for_model(model: &str) -> Option<ThinkingLevel> {
+    if model.starts_with("gemini-2.") || model.starts_with("gemini-1.") {
+        None
+    } else if model.starts_with("gemini-4")
+        || model.starts_with("gemini-3.7")
+        || model.starts_with("gemini-3.8")
+        || model.contains("-pro")
+    {
+        Some(ThinkingLevel::Low)
+    } else {
+        Some(ThinkingLevel::Minimal)
+    }
+}
 
 static RUSTLS_INIT: Once = Once::new();
 
@@ -47,8 +100,12 @@ fn ensure_rustls_provider() {
 pub struct GeminiConfig {
     /// API base URL (overridable for local mock/wire tests).
     pub base_url: String,
-    /// Model identifier (e.g., `gemini-4-hydrogen`).
+    /// Model identifier (e.g., `gemini-3-flash-preview` or `gemini-4-hydrogen`).
     pub model: String,
+    /// Whether to declare desktop tools directly (fastest) or invoke built-in `computerUse`.
+    pub tool_mode: GeminiToolMode,
+    /// Optional `thinkingLevel` override (`None` omits `thinkingConfig`).
+    pub thinking_level: Option<ThinkingLevel>,
     /// TCP/TLS connect timeout for each request.
     pub connect_timeout: Duration,
     /// Total request timeout for one planning turn.
@@ -60,6 +117,8 @@ impl Default for GeminiConfig {
         Self {
             base_url: DEFAULT_GEMINI_BASE_URL.into(),
             model: DEFAULT_GEMINI_MODEL.into(),
+            tool_mode: GeminiToolMode::DirectFunctions,
+            thinking_level: default_thinking_level_for_model(DEFAULT_GEMINI_MODEL),
             connect_timeout: Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
         }
@@ -137,10 +196,12 @@ impl GeminiClient {
             self.config.base_url.trim_end_matches('/'),
             self.config.model
         );
-        let payload = build_gemini_request_body(request);
+        let payload = build_gemini_request_body_with_config(request, &self.config);
         let started = Instant::now();
         debug!(
             model = %self.config.model,
+            tool_mode = ?self.config.tool_mode,
+            thinking_level = ?self.config.thinking_level,
             frame_bytes = request.frame.encoded_bytes.len(),
             width = request.frame.width,
             height = request.frame.height,
@@ -292,8 +353,17 @@ impl InferenceBackend for GeminiClient {
     }
 }
 
-/// Builds the stateless JSON payload for Gemini `generateContent` with Computer Use and `annotate_screen`.
+/// Builds the stateless JSON payload for Gemini `generateContent` using [`GeminiConfig::default`].
 pub fn build_gemini_request_body(request: &TurnRequest) -> Value {
+    build_gemini_request_body_with_config(request, &GeminiConfig::default())
+}
+
+/// Builds the stateless JSON payload for Gemini `generateContent` honoring `config`'s tool mode
+/// and thinking level.
+pub fn build_gemini_request_body_with_config(
+    request: &TurnRequest,
+    config: &GeminiConfig,
+) -> Value {
     let encoded_frame = STANDARD.encode(&request.frame.encoded_bytes);
     let mut parts = vec![json!({
         "text": format_user_instruction(&request.instruction, &request.history),
@@ -310,19 +380,49 @@ pub fn build_gemini_request_body(request: &TurnRequest) -> Value {
         }
     }));
 
-    json!({
+    let tools = build_tools_payload(config.tool_mode);
+    let mut body = json!({
         "systemInstruction": {
             "parts": [{
-                "text": "You control a Wayland Linux desktop using normalized 0..=999 coordinates. \
+                "text": "You control a Wayland Linux desktop using normalized 0..=999 coordinates \
+                         where (0,0) is top-left and (999,999) is bottom-right. \
                          Always include a short `intent` on every action. \
-                         Use `annotate_screen` to highlight regions or ask the user clarifying questions."
+                         For risky or irreversible actions (sending messages, deleting files, purchases, auth), \
+                         include `safety_decision: {\"decision\": \"require_confirmation\", \"explanation\": \"...\"}`. \
+                         Use `annotate_screen` to highlight regions or ask clarifying questions."
             }]
         },
         "contents": [{
             "role": "user",
             "parts": parts
         }],
-        "tools": [
+        "tools": tools
+    });
+
+    if let Some(level) = config.thinking_level
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert(
+            "generationConfig".into(),
+            json!({
+                "thinkingConfig": {
+                    "thinkingLevel": level.as_api_str()
+                }
+            }),
+        );
+    }
+
+    body
+}
+
+fn build_tools_payload(mode: GeminiToolMode) -> Value {
+    match mode {
+        GeminiToolMode::DirectFunctions => json!([
+            {
+                "functionDeclarations": direct_function_declarations()
+            }
+        ]),
+        GeminiToolMode::ComputerUse => json!([
             {
                 "computerUse": {
                     "environment": "ENVIRONMENT_DESKTOP"
@@ -331,7 +431,163 @@ pub fn build_gemini_request_body(request: &TurnRequest) -> Value {
             {
                 "functionDeclarations": [annotate_screen_declaration()]
             }
-        ]
+        ]),
+    }
+}
+
+fn direct_function_declarations() -> Vec<Value> {
+    vec![
+        click_tool_declaration(
+            "click_at",
+            "Click the mouse at normalized 0..=999 coordinates.",
+        ),
+        click_tool_declaration(
+            "double_click_at",
+            "Double-click the mouse at normalized 0..=999 coordinates.",
+        ),
+        hover_tool_declaration(),
+        drag_tool_declaration(),
+        scroll_tool_declaration(),
+        type_text_tool_declaration(),
+        key_combo_tool_declaration(),
+        wait_tool_declaration(),
+        annotate_screen_declaration(),
+    ]
+}
+
+fn safety_decision_schema() -> Value {
+    json!({
+        "type": "OBJECT",
+        "description": "Optional safety classification when an action is risky or irreversible.",
+        "properties": {
+            "decision": {
+                "type": "STRING",
+                "enum": ["regular", "require_confirmation", "blocked"]
+            },
+            "explanation": { "type": "STRING" }
+        }
+    })
+}
+
+fn click_tool_declaration(name: &str, description: &str) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "x": { "type": "INTEGER" },
+                "y": { "type": "INTEGER" },
+                "button": { "type": "STRING", "enum": ["left", "right", "middle"] },
+                "intent": { "type": "STRING" },
+                "safety_decision": safety_decision_schema()
+            },
+            "required": ["x", "y", "intent"]
+        }
+    })
+}
+
+fn hover_tool_declaration() -> Value {
+    json!({
+        "name": "hover_at",
+        "description": "Move the pointer to normalized 0..=999 coordinates without clicking.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "x": { "type": "INTEGER" },
+                "y": { "type": "INTEGER" },
+                "intent": { "type": "STRING" }
+            },
+            "required": ["x", "y", "intent"]
+        }
+    })
+}
+
+fn drag_tool_declaration() -> Value {
+    json!({
+        "name": "drag_and_drop",
+        "description": "Drag from (x, y) to (destination_x, destination_y) in 0..=999 coordinates.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "x": { "type": "INTEGER" },
+                "y": { "type": "INTEGER" },
+                "destination_x": { "type": "INTEGER" },
+                "destination_y": { "type": "INTEGER" },
+                "button": { "type": "STRING", "enum": ["left", "right", "middle"] },
+                "intent": { "type": "STRING" },
+                "safety_decision": safety_decision_schema()
+            },
+            "required": ["x", "y", "destination_x", "destination_y", "intent"]
+        }
+    })
+}
+
+fn scroll_tool_declaration() -> Value {
+    json!({
+        "name": "scroll_at",
+        "description": "Scroll at normalized 0..=999 coordinates.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "x": { "type": "INTEGER" },
+                "y": { "type": "INTEGER" },
+                "direction": { "type": "STRING", "enum": ["up", "down", "left", "right"] },
+                "magnitude": { "type": "INTEGER" },
+                "intent": { "type": "STRING" }
+            },
+            "required": ["direction", "intent"]
+        }
+    })
+}
+
+fn type_text_tool_declaration() -> Value {
+    json!({
+        "name": "type_text_at",
+        "description": "Optionally click (x, y) then type text, optionally pressing Enter.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "text": { "type": "STRING" },
+                "x": { "type": "INTEGER" },
+                "y": { "type": "INTEGER" },
+                "press_enter": { "type": "BOOLEAN" },
+                "intent": { "type": "STRING" },
+                "safety_decision": safety_decision_schema()
+            },
+            "required": ["text", "intent"]
+        }
+    })
+}
+
+fn key_combo_tool_declaration() -> Value {
+    json!({
+        "name": "key_combination",
+        "description": "Press a key chord such as `Control+c`, `Return`, or `Alt+Tab`.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "keys": { "type": "STRING" },
+                "intent": { "type": "STRING" },
+                "safety_decision": safety_decision_schema()
+            },
+            "required": ["keys", "intent"]
+        }
+    })
+}
+
+fn wait_tool_declaration() -> Value {
+    json!({
+        "name": "wait",
+        "description": "Pause briefly to allow UI transitions to settle.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "millis": { "type": "INTEGER" },
+                "intent": { "type": "STRING" }
+            },
+            "required": ["millis", "intent"]
+        }
     })
 }
 
@@ -383,7 +639,7 @@ const fn execution_status_str(status: ActionExecutionStatus) -> &'static str {
 fn annotate_screen_declaration() -> Value {
     json!({
         "name": "annotate_screen",
-        "description": "Draw a non-intrusive visual annotation or clarifying question on the user's overlay (0..=999 coordinates).",
+        "description": "Draw a non-intrusive visual annotation or clarifying question on the user's overlay (0..=999 coordinates). Use left/top/right/bottom for highlight_box, x/y for pointer_callout, text for text_banner, and question for question_prompt.",
         "parameters": {
             "type": "OBJECT",
             "properties": {

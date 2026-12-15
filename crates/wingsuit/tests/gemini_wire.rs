@@ -7,12 +7,14 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use wingsuit::inference::SecretKey;
 use wingsuit::inference::gemini::{
-    GeminiClient, GeminiConfig, build_gemini_request_body, extract_gemini_error_message,
+    GeminiClient, GeminiConfig, GeminiToolMode, ThinkingLevel, build_gemini_request_body,
+    build_gemini_request_body_with_config, default_thinking_level_for_model,
+    extract_gemini_error_message,
 };
 use wingsuit::inference::gemini_parser::parse_gemini_response;
 use wingsuit_core::{
     ActionExecutionStatus, ActionHistoryEntry, Annotation, DesktopAction, Frame, MouseButton,
-    ProviderSafetyHint, TurnRequest, ViewportPoint, ViewportRect,
+    ProviderSafetyHint, ScrollDelta, TurnRequest, ViewportPoint, ViewportRect,
 };
 
 const FIXTURE_CLICK_AND_ANNOTATE: &str = include_str!("fixtures/gemini_click_and_annotate.json");
@@ -104,10 +106,198 @@ fn request_body_uses_inline_jpeg_and_includes_safety_acknowledgement() {
         "\"name\":\"click_at\"",
         "\"safety_acknowledgement\":true",
         "\"annotate_screen\"",
+        "\"thinkingLevel\":\"minimal\"",
     ] {
         assert!(serialized.contains(expected), "missing {expected}");
     }
     assert!(!serialized.contains("fileUri"));
+    assert!(!serialized.contains("\"computerUse\""));
+
+    let declarations = body["tools"][0]["functionDeclarations"]
+        .as_array()
+        .expect("direct function declarations array");
+    let names: Vec<&str> = declarations
+        .iter()
+        .filter_map(|decl| decl["name"].as_str())
+        .collect();
+    for expected in [
+        "click_at",
+        "double_click_at",
+        "hover_at",
+        "drag_and_drop",
+        "scroll_at",
+        "type_text_at",
+        "key_combination",
+        "wait",
+        "annotate_screen",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "missing tool declaration {expected}"
+        );
+    }
+}
+
+#[test]
+fn omits_generation_config_when_thinking_level_is_none() {
+    let config = GeminiConfig {
+        model: "gemini-2.5-computer-use-preview-10-2025".into(),
+        thinking_level: None,
+        ..GeminiConfig::default()
+    };
+    let body = build_gemini_request_body_with_config(&sample_turn_request(), &config);
+    assert!(body.get("generationConfig").is_none());
+}
+
+#[test]
+fn computer_use_mode_includes_server_tool_and_configured_thinking_level() {
+    let config = GeminiConfig {
+        model: "gemini-4-hydrogen".into(),
+        tool_mode: GeminiToolMode::ComputerUse,
+        thinking_level: default_thinking_level_for_model("gemini-4-hydrogen"),
+        ..GeminiConfig::default()
+    };
+    let serialized =
+        build_gemini_request_body_with_config(&sample_turn_request(), &config).to_string();
+    assert!(serialized.contains("\"computerUse\""));
+    assert!(serialized.contains("\"ENVIRONMENT_DESKTOP\""));
+    assert!(serialized.contains("\"thinkingLevel\":\"low\""));
+    assert!(serialized.contains("\"annotate_screen\""));
+}
+
+#[test]
+fn selects_fastest_supported_thinking_level_per_model_family() {
+    let cases = [
+        ("gemini-3-flash-preview", Some(ThinkingLevel::Minimal)),
+        ("gemini-3.6-flash", Some(ThinkingLevel::Minimal)),
+        ("gemini-4-hydrogen", Some(ThinkingLevel::Low)),
+        ("gemini-3.7-flash", Some(ThinkingLevel::Low)),
+        ("gemini-3.8-flash", Some(ThinkingLevel::Low)),
+        ("gemini-3.1-pro-preview", Some(ThinkingLevel::Low)),
+        ("gemini-2.5-computer-use-preview-10-2025", None),
+        ("gemini-2.0-flash", None),
+    ];
+    for (model, expected) in cases {
+        assert_eq!(default_thinking_level_for_model(model), expected, "{model}");
+    }
+}
+
+#[test]
+fn parses_gemini_4_pointer_and_drag_actions() {
+    let raw = r#"{
+        "candidates": [{
+            "content": {
+                "parts": [
+                    {"functionCall": {"name": "click", "args": {"x": 500, "y": 500, "button": "RIGHT", "intent": "Context click"}}},
+                    {"functionCall": {"name": "left_click", "args": {"x": 400, "y": 400, "button": "right", "intent": "Forced left click"}}},
+                    {"functionCall": {"name": "middle_click", "args": {"x": 200, "y": 300, "intent": "Middle click"}}},
+                    {"functionCall": {"name": "double_click", "args": {"x": 250, "y": 350, "intent": "Open item"}}},
+                    {"functionCall": {"name": "move", "args": {"x": 100, "y": 100, "intent": "Hover corner"}}},
+                    {"functionCall": {"name": "drag", "args": {"start_x": 100, "start_y": 200, "end_x": 600, "end_y": 700, "intent": "Drag window"}}},
+                    {"functionCall": {"name": "left_click_drag", "args": {"from_x": 10, "from_y": 20, "to_x": 30, "to_y": 40, "button": "right", "intent": "Select text"}}}
+                ]
+            }
+        }]
+    }"#;
+    let parsed = parse_gemini_response(raw).expect("valid gemini 4 pointer response");
+    let actions: Vec<DesktopAction> = parsed.steps.into_iter().map(|step| step.action).collect();
+    assert_eq!(
+        actions,
+        vec![
+            DesktopAction::Click {
+                at: ViewportPoint::new(500, 500).expect("point"),
+                button: MouseButton::Right,
+            },
+            DesktopAction::Click {
+                at: ViewportPoint::new(400, 400).expect("point"),
+                button: MouseButton::Left,
+            },
+            DesktopAction::Click {
+                at: ViewportPoint::new(200, 300).expect("point"),
+                button: MouseButton::Middle,
+            },
+            DesktopAction::DoubleClick {
+                at: ViewportPoint::new(250, 350).expect("point"),
+                button: MouseButton::Left,
+            },
+            DesktopAction::Move {
+                to: ViewportPoint::new(100, 100).expect("point"),
+            },
+            DesktopAction::Drag {
+                from: ViewportPoint::new(100, 200).expect("point"),
+                to: ViewportPoint::new(600, 700).expect("point"),
+                button: MouseButton::Left,
+            },
+            DesktopAction::Drag {
+                from: ViewportPoint::new(10, 20).expect("point"),
+                to: ViewportPoint::new(30, 40).expect("point"),
+                button: MouseButton::Left,
+            },
+        ]
+    );
+}
+
+#[test]
+fn parses_gemini_4_scroll_type_and_hotkey_actions() {
+    let raw = r#"{
+        "candidates": [{
+            "content": {
+                "parts": [
+                    {"functionCall": {"name": "scroll", "args": {"x": 500, "y": 500, "scroll_direction": "UP", "amount": 5, "intent": "Scroll up"}}},
+                    {"functionCall": {"name": "scroll", "args": {"x": 500, "y": 500, "delta_x": -2, "delta_y": 4, "intent": "Scroll delta"}}},
+                    {"functionCall": {"name": "type_text", "args": {"content": "hello", "enter": true, "intent": "Type greeting"}}},
+                    {"functionCall": {"name": "hotkey", "args": {"keys": ["Control", "Shift", "t"], "intent": "Reopen tab"}}},
+                    {"functionCall": {"name": "press_key", "args": {"key": "Return", "intent": "Submit"}}}
+                ]
+            }
+        }]
+    }"#;
+    let parsed = parse_gemini_response(raw).expect("valid gemini 4 keyboard/scroll response");
+    let actions: Vec<DesktopAction> = parsed.steps.into_iter().map(|step| step.action).collect();
+    assert_eq!(
+        actions,
+        vec![
+            DesktopAction::Scroll {
+                at: ViewportPoint::new(500, 500).expect("point"),
+                delta: ScrollDelta { dx: 0, dy: -5 },
+            },
+            DesktopAction::Scroll {
+                at: ViewportPoint::new(500, 500).expect("point"),
+                delta: ScrollDelta { dx: -2, dy: 4 },
+            },
+            DesktopAction::TypeText {
+                text: "hello".into(),
+                press_enter: true,
+            },
+            DesktopAction::KeyCombination {
+                keys: vec!["Control".into(), "Shift".into(), "t".into()],
+            },
+            DesktopAction::KeyCombination {
+                keys: vec!["Return".into()],
+            },
+        ]
+    );
+}
+
+#[test]
+fn highlight_box_falls_back_to_centered_xy_when_bounds_omitted() {
+    let raw = r#"{
+        "candidates": [{
+            "content": {
+                "parts": [
+                    {"functionCall": {"name": "annotate_screen", "args": {"kind": "highlight_box", "x": 500, "y": 500, "label": "Center"}}}
+                ]
+            }
+        }]
+    }"#;
+    let parsed = parse_gemini_response(raw).expect("valid centered highlight box");
+    assert_eq!(
+        parsed.annotations,
+        vec![Annotation::HighlightBox {
+            region: ViewportRect::new(440, 460, 560, 540).expect("rect"),
+            label: Some("Center".into()),
+        }]
+    );
 }
 
 fn sample_turn_request() -> TurnRequest {
