@@ -38,9 +38,15 @@ and OS actuation that classifies actions as allowed,
 requiring explicit confirmation, or blocked.
 _Avoid_: Guardrail, filter, validator
 
-**ArmingMode**: Whether Wingsuit only previews proposed DesktopActions on the
-Overlay (`DryRun`) or dispatches them to the OS (`Armed`).
+**ArmingMode**: Whether Wingsuit previews proposed DesktopActions on the Overlay
+(`DryRun`), explains and annotates without ever permitting OS input (`Guide`),
+or dispatches actions to the OS (`Armed`).
 _Avoid_: Live mode, safe mode, flag
+
+**LocalCommand**: A deterministic Instruction intercepted
+and translated locally inside `wingsuit-core` before invoking cloud
+or local model inference, still routed through `SafetyGate` and `ArmingMode`.
+_Avoid_: Macro, hotkey hack, bypass
 
 **Takeover**: Immediate suspension of autonomous actuation triggered by physical
 user input or a kill-switch hotkey.

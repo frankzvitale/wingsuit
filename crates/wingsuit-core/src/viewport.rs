@@ -47,7 +47,7 @@ impl fmt::Display for ViewportError {
 impl std::error::Error for ViewportError {}
 
 /// Screen coordinate on a normalized `0..=999` grid, independent of physical output size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ViewportPoint {
     x: u16,
     y: u16,
@@ -61,6 +61,9 @@ pub struct PhysicalPoint {
 }
 
 impl ViewportPoint {
+    /// Center of the normalized `0..=999` viewport grid.
+    pub const CENTER: Self = Self { x: 500, y: 500 };
+
     /// Constructs a validated normalized point.
     ///
     /// # Errors

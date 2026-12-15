@@ -8,6 +8,32 @@ pub const DEFAULT_SETTLE_WINDOW_MS: u64 = 250;
 /// Default normalized `0..=999` axis delta treated as unsolicited physical pointer movement.
 pub const DEFAULT_MAX_DRIFT_UNITS: u16 = 25;
 
+/// Assistive settle window (milliseconds) accommodating trackpoint/gamepad pointer lag.
+pub const ASSISTIVE_SETTLE_WINDOW_MS: u64 = 450;
+
+/// Assistive normalized `0..=999` drift threshold tolerating micro-drift without blocking takeover.
+pub const ASSISTIVE_MAX_DRIFT_UNITS: u16 = 80;
+
+/// Configurable pointer-drift sensitivity profile for automatic physical Takeover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TakeoverProfile {
+    /// Standard mouse/touchpad sensitivity (250 ms settle, 25/1000 drift threshold).
+    #[default]
+    Standard,
+    /// High-tolerance profile for trackpoints, gamepads, or assistive pointers (450 ms / 80 units).
+    Assistive,
+}
+
+impl TakeoverProfile {
+    /// Returns `(settle_window_ms, max_drift_units)` for this profile.
+    pub const fn thresholds(self) -> (u64, u16) {
+        match self {
+            Self::Standard => (DEFAULT_SETTLE_WINDOW_MS, DEFAULT_MAX_DRIFT_UNITS),
+            Self::Assistive => (ASSISTIVE_SETTLE_WINDOW_MS, ASSISTIVE_MAX_DRIFT_UNITS),
+        }
+    }
+}
+
 /// Reason why physical user activity triggered an automatic [`crate::Session`] takeover.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TakeoverReason {
@@ -55,6 +81,17 @@ impl Default for CursorTakeoverDetector {
 }
 
 impl CursorTakeoverDetector {
+    /// Creates a detector configured from a named [`TakeoverProfile`].
+    pub const fn from_profile(profile: TakeoverProfile) -> Self {
+        let (settle_window_ms, max_drift_units) = profile.thresholds();
+        Self {
+            settle_window_ms,
+            max_drift_units,
+            expected_cursor: None,
+            last_injection_ms: None,
+        }
+    }
+
     /// Creates a detector with explicit settle window (milliseconds) and drift threshold (`0..=999`).
     pub fn new(settle_window_ms: u64, max_drift_units: u16) -> Self {
         Self {

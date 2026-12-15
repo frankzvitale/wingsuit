@@ -484,3 +484,41 @@ async fn abort_cancels_inflight_turn_and_resume_clears_cancel_for_next_turn() {
     let _ = shutdown_tx.send(());
     assert!(daemon_task.await.expect("daemon join").is_ok());
 }
+
+#[tokio::test]
+async fn guide_daemon_and_local_fast_path_work_over_unix_socket() {
+    let socket = temp_socket_path("guide-local-fast");
+    let actuator = SharedActuator::default();
+    let overlay = SharedOverlay::default();
+    let mut daemon = DaemonServer::bind(
+        socket.clone(),
+        Session::new(ArmingMode::Guide, SafetyGate::standard()),
+        FakeCapture,
+        StaticInference {
+            response: sample_click_response(ProviderSafetyHint::Regular),
+        },
+        actuator.clone(),
+        overlay.clone(),
+    )
+    .expect("bind guide daemon");
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let daemon_task = tokio::spawn(async move { daemon.serve_until(shutdown_rx).await });
+
+    let guided = send_control_request(
+        &socket,
+        &ControlRequest::Instruct {
+            instruction: "next tab".into(),
+        },
+    )
+    .await
+    .expect("guide reply");
+    assert!(guided.ok);
+    assert_eq!(guided.arming_mode, "Guide");
+    assert!(guided.message.contains("guided 1 action(s)"));
+    assert!(actuator.executed.lock().expect("lock").is_empty());
+    assert!(!overlay.last.lock().expect("lock").is_empty());
+
+    let _ = shutdown_tx.send(());
+    assert!(daemon_task.await.expect("daemon join").is_ok());
+}

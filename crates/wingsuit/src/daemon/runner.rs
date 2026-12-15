@@ -11,8 +11,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, watch};
 use tracing::{info, instrument, warn};
 use wingsuit_core::{
-    DesktopAction, InferenceBackend, InputActuator, OverlaySurface, PortError, ScreenCapture,
-    Session, SessionOutcome, SessionPhase, SessionSnapshot,
+    DesktopAction, InferenceBackend, InputActuator, MultiTurnBudget, OverlaySurface, PortError,
+    ScreenCapture, Session, SessionOutcome, SessionPhase, SessionSnapshot, TurnTimings,
 };
 
 use crate::daemon::control::{
@@ -145,6 +145,7 @@ struct SessionWorker<C, I, A, O> {
     inference: I,
     actuator: A,
     overlay: O,
+    max_turns: usize,
     started_at: Instant,
     shared: Arc<SharedState>,
 }
@@ -232,19 +233,37 @@ where
             return Ok(format_outcome(&SessionOutcome::PausedByTakeover { reason }));
         }
 
+        let turn_started = Instant::now();
         let shared = Arc::clone(&self.shared);
         let started_at = self.started_at;
-        let result = self.session.run_instruction_with_hooks(
+        let result = self.session.run_multi_turn_with_hooks(
             instruction,
+            MultiTurnBudget::new(self.max_turns),
             &mut self.capture,
             &mut self.inference,
             &mut self.actuator,
             &mut self.overlay,
             || shared.take_abort_reason(),
             |_| u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            |_| Ok(!shared.is_shutdown()),
         );
         match result {
-            Ok(outcome) => Ok(format_outcome(&outcome)),
+            Ok(report) => {
+                let timings = TurnTimings {
+                    total_ms: u64::try_from(turn_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    turns_executed: report.turns,
+                    used_local_fast_path: report.used_local_fast_path,
+                    ..TurnTimings::default()
+                };
+                info!(
+                    total_ms = timings.total_ms,
+                    turns = timings.turns_executed,
+                    total_actions = report.total_actions,
+                    local_fast_path = timings.used_local_fast_path,
+                    "completed session instruction"
+                );
+                Ok(format_multi_turn_report(&report))
+            }
             Err(err) => {
                 if let Some(reason) = self.shared.take_abort_reason() {
                     self.session
@@ -264,6 +283,7 @@ pub struct DaemonServer<C, I, A, O> {
     inference: Option<I>,
     actuator: Option<A>,
     overlay: Option<O>,
+    max_turns: usize,
     socket_path: PathBuf,
     listener: UnixListener,
     shared: Arc<SharedState>,
@@ -338,10 +358,18 @@ where
             inference: Some(inference),
             actuator: Some(actuator),
             overlay: Some(overlay),
+            max_turns: 1,
             socket_path,
             listener,
             shared,
         })
+    }
+
+    /// Configures the maximum observe->act turns per instruction (clamped to at least 1).
+    #[must_use]
+    pub const fn with_max_turns(mut self, max_turns: usize) -> Self {
+        self.max_turns = max_turns;
+        self
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -424,6 +452,7 @@ where
             inference,
             actuator,
             overlay,
+            max_turns: self.max_turns,
             started_at: Instant::now(),
             shared: Arc::clone(&self.shared),
         })
@@ -494,10 +523,23 @@ async fn dispatch_socket_request(
     }
 }
 
+fn format_multi_turn_report(report: &wingsuit_core::MultiTurnReport) -> String {
+    let summary = format_outcome(&report.outcome);
+    if report.turns > 1 {
+        format!(
+            "{summary} ({} turns, {} total action(s))",
+            report.turns, report.total_actions
+        )
+    } else {
+        summary
+    }
+}
+
 fn format_outcome(outcome: &SessionOutcome) -> String {
     match outcome {
         SessionOutcome::Executed { count } => format!("executed {count} action(s)"),
         SessionOutcome::Previewed { count } => format!("previewed {count} action(s) in dry-run"),
+        SessionOutcome::Guided { count } => format!("guided {count} action(s) without OS input"),
         SessionOutcome::AwaitingConfirmation { reason } => {
             format!("awaiting confirmation: {reason}")
         }
