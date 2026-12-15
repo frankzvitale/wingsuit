@@ -7,4 +7,4 @@ pub mod secret;
 
 pub use demo::DemoInference;
 pub use gemini::{GeminiClient, GeminiConfig};
-pub use secret::SecretKey;
+pub use secret::{SecretKey, SecretPresence};

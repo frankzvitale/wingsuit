@@ -123,13 +123,17 @@ impl InferenceBackend for LiveInference {
     }
 }
 
+enum PlannerChoice {
+    Demo,
+    Gemini { model: String },
+}
+
 struct RunOptions {
     socket: PathBuf,
-    armed: bool,
-    demo: bool,
+    arming: ArmingMode,
+    planner: PlannerChoice,
     initial_instruction: Option<String>,
-    model: String,
-    no_overlay: bool,
+    enable_overlay: bool,
 }
 
 /// Executes a parsed [`Cli`] command and returns a user-facing status line on success.
@@ -142,7 +146,7 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
     match cli.command {
         None | Some(Command::Version) => Ok(format!("wingsuit {}", env!("CARGO_PKG_VERSION"))),
         Some(Command::Status) => query_status(&socket).await,
-        Some(Command::Doctor) => run_doctor_command().await,
+        Some(Command::Doctor) => run_doctor_command(&socket).await,
         Some(Command::Run {
             dry_run: _,
             armed,
@@ -151,13 +155,22 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
             model,
             no_overlay,
         }) => {
+            let arming = if armed {
+                ArmingMode::Armed
+            } else {
+                ArmingMode::DryRun
+            };
+            let planner = if demo {
+                PlannerChoice::Demo
+            } else {
+                PlannerChoice::Gemini { model }
+            };
             run_live_daemon(RunOptions {
                 socket,
-                armed,
-                demo,
+                arming,
+                planner,
                 initial_instruction: instruction,
-                model,
-                no_overlay,
+                enable_overlay: !no_overlay,
             })
             .await
         }
@@ -165,8 +178,8 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
     }
 }
 
-async fn run_doctor_command() -> Result<String, PortError> {
-    let report = run_live_doctor().await;
+async fn run_doctor_command(socket: &Path) -> Result<String, PortError> {
+    let report = run_live_doctor(socket).await;
     let formatted = report.format_plain();
     if report.has_failures() {
         println!("{formatted}");
@@ -222,46 +235,41 @@ fn format_reply(reply: &ControlReply) -> String {
 }
 
 fn build_live_inference(
-    demo: bool,
-    model: String,
+    planner: PlannerChoice,
     runtime: tokio::runtime::Handle,
 ) -> Result<LiveInference, PortError> {
-    if demo {
-        return Ok(LiveInference::Demo(DemoInference::new()));
+    match planner {
+        PlannerChoice::Demo => Ok(LiveInference::Demo(DemoInference::new())),
+        PlannerChoice::Gemini { model } => {
+            let api_key = SecretKey::from_env_or_file("GEMINI_API_KEY", "GEMINI_API_KEY_FILE")?;
+            let client = GeminiClient::new(
+                GeminiConfig {
+                    model,
+                    ..GeminiConfig::default()
+                },
+                api_key,
+                runtime,
+            )?;
+            Ok(LiveInference::Gemini(client))
+        }
     }
-    let api_key = SecretKey::from_env_or_file("GEMINI_API_KEY", "GEMINI_API_KEY_FILE")?;
-    let client = GeminiClient::new(
-        GeminiConfig {
-            model,
-            ..GeminiConfig::default()
-        },
-        api_key,
-        runtime,
-    )?;
-    Ok(LiveInference::Gemini(client))
 }
 
 async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
     let runtime = tokio::runtime::Handle::current();
-    let inference = build_live_inference(options.demo, options.model, runtime.clone())?;
+    let inference = build_live_inference(options.planner, runtime.clone())?;
     let capture = WaylandScreenCapture::connect().await?;
-    let overlay = if options.no_overlay {
-        WaylandOverlay::noop()
-    } else {
+    let overlay = if options.enable_overlay {
         WaylandOverlay::connect_or_noop()
-    };
-    let actuator = if options.armed {
-        LiveActuator::Armed(WaylandVirtualInput::connect(runtime)?)
     } else {
-        LiveActuator::DryRun(DryRunNoopActuator)
+        WaylandOverlay::noop()
     };
-    let arming = if options.armed {
-        ArmingMode::Armed
-    } else {
-        ArmingMode::DryRun
+    let actuator = match options.arming {
+        ArmingMode::Armed => LiveActuator::Armed(WaylandVirtualInput::connect(runtime)?),
+        ArmingMode::DryRun => LiveActuator::DryRun(DryRunNoopActuator),
     };
 
-    let session = Session::new(arming, SafetyGate::conservative());
+    let session = Session::new(options.arming, SafetyGate::conservative());
     let mut daemon = DaemonServer::bind(
         options.socket,
         session,

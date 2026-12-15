@@ -3,8 +3,22 @@
 use std::env;
 use std::fmt;
 use std::fs;
+use std::path::PathBuf;
 
 use wingsuit_core::PortError;
+
+/// Read-only presence check for an API credential (never holds secret values).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretPresence {
+    /// File-based credential env var points to an existing file.
+    KeyFileExists(PathBuf),
+    /// File-based credential env var points to a missing path.
+    KeyFileMissing(PathBuf),
+    /// Direct environment variable is set and non-empty.
+    EnvVarSet,
+    /// Neither credential source is configured in this shell.
+    NotSet,
+}
 
 /// Redacted API key wrapper that never prints its underlying value via [`fmt::Debug`].
 #[derive(Clone, PartialEq, Eq)]
@@ -53,6 +67,26 @@ impl SecretKey {
             )
         })?;
         Self::new(raw)
+    }
+
+    /// Checks credential availability using the exact precedence of [`Self::from_env_or_file`]
+    /// without reading file contents or exposing secret values.
+    #[must_use]
+    pub fn probe_env_or_file(env_var: &str, file_env_var: &str) -> SecretPresence {
+        if let Ok(path) = env::var(file_env_var) {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                let candidate = PathBuf::from(trimmed);
+                if candidate.is_file() {
+                    return SecretPresence::KeyFileExists(candidate);
+                }
+                return SecretPresence::KeyFileMissing(candidate);
+            }
+        }
+        if env::var(env_var).is_ok_and(|raw| !raw.trim().is_empty()) {
+            return SecretPresence::EnvVarSet;
+        }
+        SecretPresence::NotSet
     }
 
     /// Exposes the raw credential strictly at the outbound HTTP header boundary.

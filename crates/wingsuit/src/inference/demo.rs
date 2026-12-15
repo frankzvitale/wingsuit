@@ -6,6 +6,7 @@
 use wingsuit_core::{
     Annotation, DesktopAction, InferenceBackend, MouseButton, PortError, ProposedStep,
     ProviderSafetyHint, TurnRequest, TurnResponse, ViewportPoint, ViewportRect,
+    viewport::NORMALIZED_MAX,
 };
 
 const MAX_BANNER_PREVIEW_CHARS: usize = 48;
@@ -56,8 +57,8 @@ fn demo_target_point(request: &TurnRequest) -> Result<ViewportPoint, PortError> 
 fn highlight_around(center: ViewportPoint, half_extent: u16) -> Result<ViewportRect, PortError> {
     let left = center.x().saturating_sub(half_extent);
     let top = center.y().saturating_sub(half_extent);
-    let right = center.x().saturating_add(half_extent).min(999);
-    let bottom = center.y().saturating_add(half_extent).min(999);
+    let right = center.x().saturating_add(half_extent).min(NORMALIZED_MAX);
+    let bottom = center.y().saturating_add(half_extent).min(NORMALIZED_MAX);
     ViewportRect::new(left, top, right, bottom)
         .map_err(|err| PortError::new("demo", format!("invalid demo highlight rect: {err}")))
 }
@@ -93,10 +94,8 @@ fn build_regular_plan(
             intent: format!("Demo click for \"{preview}\""),
             provider_safety: ProviderSafetyHint::Regular,
         }],
+        // `Session` renders `response.message` as the top `TextBanner`, so emit only target marks here.
         annotations: vec![
-            Annotation::TextBanner {
-                text: format!("Demo: {preview}"),
-            },
             Annotation::HighlightBox {
                 region,
                 label: Some("Demo target".into()),
@@ -106,7 +105,7 @@ fn build_regular_plan(
                 label: "Demo click".into(),
             },
         ],
-        message: Some(format!("Demo plan for \"{preview}\" (offline, no API key)")),
+        message: Some(format!("Demo: {preview} (offline, no API key)")),
     })
 }
 
@@ -117,7 +116,8 @@ fn build_confirmation_plan(
 ) -> Result<TurnResponse, PortError> {
     let region = highlight_around(target, 80)?;
     let preview = preview_text(instruction);
-    let explanation = "Demo confirmation — run `wingsuit confirm` or `wingsuit deny`.".to_owned();
+    // Keep strictly ASCII so the 8x8 bitmap overlay font renders every glyph cleanly.
+    let explanation = "Demo confirmation - run `wingsuit confirm` or `wingsuit deny`.".to_owned();
     Ok(TurnResponse {
         steps: vec![ProposedStep {
             call_id: Some(call_id),
@@ -127,23 +127,14 @@ fn build_confirmation_plan(
                 button: MouseButton::Left,
             },
             intent: format!("Confirm demo action for \"{preview}\""),
-            provider_safety: ProviderSafetyHint::RequireConfirmation {
-                explanation: explanation.clone(),
-            },
+            provider_safety: ProviderSafetyHint::RequireConfirmation { explanation },
         }],
-        annotations: vec![
-            Annotation::HighlightBox {
-                region,
-                label: Some("Confirmation target".into()),
-            },
-            Annotation::QuestionPrompt {
-                anchor: Some(target),
-                question: explanation,
-            },
-        ],
-        message: Some(format!(
-            "Demo confirmation plan for \"{preview}\" (offline, no API key)"
-        )),
+        // `Session` appends the `QuestionPrompt` overlay for `RequireConfirmation` steps.
+        annotations: vec![Annotation::HighlightBox {
+            region,
+            label: Some("Confirmation target".into()),
+        }],
+        message: None,
     })
 }
 
@@ -180,11 +171,12 @@ mod tests {
         assert_eq!(res.steps[0].call_id.as_deref(), Some("demo_call_1"));
         assert_eq!(res.steps[0].tool_name.as_deref(), Some("click_at"));
         assert_eq!(res.steps[0].provider_safety, ProviderSafetyHint::Regular);
-        assert_eq!(res.annotations.len(), 3);
+        assert_eq!(res.annotations.len(), 2);
+        assert!(res.message.is_some());
     }
 
     #[test]
-    fn confirm_keyword_emits_confirmation_step_and_question_prompt() {
+    fn confirm_keyword_emits_confirmation_step_without_duplicate_prompt() {
         let mut demo = DemoInference::new();
         let cursor = ViewportPoint::new(240, 360).expect("valid cursor");
         let req = sample_request("confirm sending message", Some(cursor));
@@ -192,12 +184,12 @@ mod tests {
 
         assert!(matches!(
             res.steps[0].provider_safety,
-            ProviderSafetyHint::RequireConfirmation { .. }
+            ProviderSafetyHint::RequireConfirmation { ref explanation } if explanation.is_ascii()
         ));
-        assert!(
-            res.annotations
-                .iter()
-                .any(|ann| matches!(ann, Annotation::QuestionPrompt { .. }))
-        );
+        assert_eq!(res.annotations.len(), 1);
+        assert!(matches!(
+            res.annotations[0],
+            Annotation::HighlightBox { .. }
+        ));
     }
 }
