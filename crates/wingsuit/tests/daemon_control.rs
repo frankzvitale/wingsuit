@@ -4,8 +4,9 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use wingsuit::daemon::{ControlRequest, DaemonServer, send_control_request};
 use wingsuit::inference::DemoInference;
 use wingsuit_core::{
@@ -324,6 +325,161 @@ async fn demo_inference_previews_and_gates_confirmations_over_unix_socket() {
         .await
         .expect("deny reply");
     assert_eq!(denied.state, "idle");
+
+    let _ = shutdown_tx.send(());
+    assert!(daemon_task.await.expect("daemon join").is_ok());
+}
+
+struct CancellableInference {
+    runtime: tokio::runtime::Handle,
+    cancel_rx: watch::Receiver<bool>,
+    started_tx: Option<oneshot::Sender<()>>,
+    block_first_turn: bool,
+    response: TurnResponse,
+}
+
+impl InferenceBackend for CancellableInference {
+    fn plan_turn(&mut self, _request: &TurnRequest) -> Result<TurnResponse, PortError> {
+        if std::mem::replace(&mut self.block_first_turn, false) {
+            if let Some(tx) = self.started_tx.take() {
+                let _ = tx.send(());
+            }
+            let mut rx = self.cancel_rx.clone();
+            let _ = self.runtime.block_on(rx.wait_for(|cancelled| *cancelled));
+            return Err(PortError::new("fake", "request cancelled"));
+        }
+        if *self.cancel_rx.borrow() {
+            return Err(PortError::new("fake", "cancel flag still set after resume"));
+        }
+        Ok(self.response.clone())
+    }
+}
+
+#[tokio::test]
+async fn shutdown_cancels_inflight_inference_immediately() {
+    let socket = temp_socket_path("shutdown-cancel");
+    let actuator = SharedActuator::default();
+    let overlay = SharedOverlay::default();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (started_tx, started_rx) = oneshot::channel();
+
+    let mut daemon = DaemonServer::bind_with_cancel(
+        socket.clone(),
+        Session::new(ArmingMode::DryRun, SafetyGate::standard()),
+        FakeCapture,
+        CancellableInference {
+            runtime: tokio::runtime::Handle::current(),
+            cancel_rx,
+            started_tx: Some(started_tx),
+            block_first_turn: true,
+            response: sample_click_response(ProviderSafetyHint::Regular),
+        },
+        actuator,
+        overlay,
+        cancel_tx,
+    )
+    .expect("bind daemon");
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let daemon_task = tokio::spawn(async move { daemon.serve_until(shutdown_rx).await });
+
+    let instruct_socket = socket.clone();
+    let instruct_task = tokio::spawn(async move {
+        send_control_request(
+            &instruct_socket,
+            &ControlRequest::Instruct {
+                instruction: "slow turn".into(),
+            },
+        )
+        .await
+    });
+
+    started_rx.await.expect("inference started");
+    let _ = shutdown_tx.send(());
+
+    let daemon_res = tokio::time::timeout(Duration::from_secs(2), daemon_task)
+        .await
+        .expect("shutdown must cancel in-flight inference immediately")
+        .expect("daemon join");
+    assert!(daemon_res.is_ok());
+    let _ = instruct_task.await;
+}
+
+#[tokio::test]
+async fn abort_cancels_inflight_turn_and_resume_clears_cancel_for_next_turn() {
+    let socket = temp_socket_path("abort-cancel-resume");
+    let actuator = SharedActuator::default();
+    let overlay = SharedOverlay::default();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (started_tx, started_rx) = oneshot::channel();
+
+    let mut daemon = DaemonServer::bind_with_cancel(
+        socket.clone(),
+        Session::new(ArmingMode::DryRun, SafetyGate::standard()),
+        FakeCapture,
+        CancellableInference {
+            runtime: tokio::runtime::Handle::current(),
+            cancel_rx: cancel_rx.clone(),
+            started_tx: Some(started_tx),
+            block_first_turn: true,
+            response: sample_click_response(ProviderSafetyHint::Regular),
+        },
+        actuator,
+        overlay,
+        cancel_tx,
+    )
+    .expect("bind daemon");
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let daemon_task = tokio::spawn(async move { daemon.serve_until(shutdown_rx).await });
+
+    let instruct_socket = socket.clone();
+    let first_turn = tokio::spawn(async move {
+        send_control_request(
+            &instruct_socket,
+            &ControlRequest::Instruct {
+                instruction: "slow turn".into(),
+            },
+        )
+        .await
+    });
+
+    started_rx.await.expect("first turn started");
+
+    let abort_reply = send_control_request(
+        &socket,
+        &ControlRequest::Abort {
+            reason: Some("Super+Escape".into()),
+        },
+    )
+    .await
+    .expect("abort reply");
+    assert_eq!(abort_reply.state, "paused_by_takeover");
+
+    let first_reply = tokio::time::timeout(Duration::from_secs(2), first_turn)
+        .await
+        .expect("abort must unblock in-flight turn immediately")
+        .expect("join first turn")
+        .expect("first turn reply");
+    assert!(first_reply.ok);
+    assert_eq!(first_reply.state, "paused_by_takeover");
+
+    let resumed = send_control_request(&socket, &ControlRequest::Resume)
+        .await
+        .expect("resume reply");
+    assert_eq!(resumed.state, "idle");
+    assert!(!*cancel_rx.borrow());
+
+    let second_reply = send_control_request(
+        &socket,
+        &ControlRequest::Instruct {
+            instruction: "next turn".into(),
+        },
+    )
+    .await
+    .expect("second turn reply");
+    assert!(second_reply.ok);
+    assert_eq!(second_reply.state, "idle");
 
     let _ = shutdown_tx.send(());
     assert!(daemon_task.await.expect("daemon join").is_ok());

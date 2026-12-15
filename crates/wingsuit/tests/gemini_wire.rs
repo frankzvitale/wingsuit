@@ -1,6 +1,14 @@
 //! Wire-protocol fixture tests for the Gemini Computer Use adapter.
 
-use wingsuit::inference::gemini::build_gemini_request_body;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
+use tokio::sync::{oneshot, watch};
+use wingsuit::inference::SecretKey;
+use wingsuit::inference::gemini::{
+    GeminiClient, GeminiConfig, build_gemini_request_body, extract_gemini_error_message,
+};
 use wingsuit::inference::gemini_parser::parse_gemini_response;
 use wingsuit_core::{
     ActionExecutionStatus, ActionHistoryEntry, Annotation, DesktopAction, Frame, MouseButton,
@@ -100,4 +108,208 @@ fn request_body_uses_inline_jpeg_and_includes_safety_acknowledgement() {
         assert!(serialized.contains(expected), "missing {expected}");
     }
     assert!(!serialized.contains("fileUri"));
+}
+
+fn sample_turn_request() -> TurnRequest {
+    TurnRequest {
+        instruction: "highlight center".into(),
+        frame: Frame {
+            width: 1280,
+            height: 720,
+            timestamp_ms: 42,
+            encoded_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            mime_type: "image/jpeg".into(),
+            cursor: None,
+            damage: vec![],
+        },
+        history: vec![],
+        store_remote: false,
+    }
+}
+
+#[test]
+fn extracts_and_sanitizes_gemini_error_message() {
+    let raw = r#"{"error":{"code":404,"message":"models/gemini-4-hydrogen is not found\nfor API version v1beta"}}"#;
+    assert_eq!(
+        extract_gemini_error_message(raw).as_deref(),
+        Some("models/gemini-4-hydrogen is not found for API version v1beta")
+    );
+
+    let long_msg = "x".repeat(300);
+    let long_json = format!(r#"{{"error":{{"message":"{long_msg}"}}}}"#);
+    let truncated = extract_gemini_error_message(&long_json).expect("extracted");
+    assert!(truncated.ends_with("..."));
+    assert_eq!(truncated.chars().count(), 243);
+
+    assert!(extract_gemini_error_message("not json").is_none());
+    assert!(extract_gemini_error_message(r#"{"error":{"message":"   "}}"#).is_none());
+}
+
+#[tokio::test]
+async fn plan_turn_surfaces_api_error_message_without_leaking_key() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let secret_value = "secret-test-key-never-leak";
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buf = [0_u8; 4096];
+        let _ = stream.read(&mut buf).await;
+        let body = format!(
+            r#"{{"error":{{"code":404,"message":"models/gemini-4-hydrogen is not found (echo {secret_value})"}}}}"#
+        );
+        let response = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+
+    let client = GeminiClient::new(
+        GeminiConfig {
+            base_url: format!("http://{addr}/v1beta"),
+            ..GeminiConfig::default()
+        },
+        SecretKey::new(secret_value).expect("valid key"),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("build client");
+
+    let err = client
+        .plan_turn_async(&sample_turn_request())
+        .await
+        .expect_err("404 must fail");
+    let text = err.to_string();
+    assert!(
+        text.contains(
+            "HTTP 404 from Gemini API: models/gemini-4-hydrogen is not found (echo [REDACTED])"
+        ),
+        "unexpected error text: {text}"
+    );
+    assert!(!text.contains(secret_value));
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn plan_turn_cancels_inflight_request_immediately() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (accepted_tx, accepted_rx) = oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        let (_stream, _) = listener.accept().await.expect("accept");
+        let _ = accepted_tx.send(());
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let client = GeminiClient::new(
+        GeminiConfig {
+            base_url: format!("http://{addr}/v1beta"),
+            timeout: Duration::from_secs(30),
+            ..GeminiConfig::default()
+        },
+        SecretKey::new("test-key").expect("valid key"),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("build client")
+    .with_cancel(cancel_rx);
+
+    let request = sample_turn_request();
+    let cancel_task = tokio::spawn(async move {
+        accepted_rx.await.expect("accepted");
+        let _ = cancel_tx.send(true);
+    });
+
+    let result = tokio::time::timeout(Duration::from_secs(2), client.plan_turn_async(&request))
+        .await
+        .expect("cancellation must complete promptly instead of waiting 30s");
+    let err = result.expect_err("cancelled turn must fail");
+    assert!(
+        err.to_string().contains("cancelled"),
+        "unexpected error: {err}"
+    );
+    cancel_task.await.expect("cancel task");
+    server.abort();
+}
+
+#[test]
+fn default_gemini_config_uses_expected_timeouts() {
+    let config = GeminiConfig::default();
+    assert_eq!(config.connect_timeout, Duration::from_secs(10));
+    assert_eq!(config.timeout, Duration::from_secs(60));
+}
+
+#[tokio::test]
+async fn plan_turn_surfaces_timeout_root_cause() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let server = tokio::spawn(async move {
+        let (_stream, _) = listener.accept().await.expect("accept");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+
+    let client = GeminiClient::new(
+        GeminiConfig {
+            base_url: format!("http://{addr}/v1beta"),
+            timeout: Duration::from_millis(80),
+            ..GeminiConfig::default()
+        },
+        SecretKey::new("test-key").expect("valid key"),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("build client");
+
+    let err = client
+        .plan_turn_async(&sample_turn_request())
+        .await
+        .expect_err("stalled server must time out");
+    let text = err.to_string();
+    assert!(
+        text.contains("(timed out)"),
+        "timeout classification must be surfaced: {text}"
+    );
+    assert!(
+        text.matches(": ").count() >= 3,
+        "underlying error source chain must be appended: {text}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn plan_turn_surfaces_connect_failure_and_strips_url_secrets() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+
+    let url_secret = "url-secret-never-leak";
+    let client = GeminiClient::new(
+        GeminiConfig {
+            base_url: format!("http://{addr}/?key={url_secret}#"),
+            connect_timeout: Duration::from_secs(2),
+            timeout: Duration::from_secs(2),
+            ..GeminiConfig::default()
+        },
+        SecretKey::new("header-secret-never-leak").expect("valid key"),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("build client");
+
+    let err = client
+        .plan_turn_async(&sample_turn_request())
+        .await
+        .expect_err("closed loopback port must fail connect");
+    let text = err.to_string();
+    assert!(
+        text.contains("(connect failed)"),
+        "connect classification must be surfaced: {text}"
+    );
+    assert!(
+        text.matches(": ").count() >= 3,
+        "underlying connect cause chain must be appended: {text}"
+    );
+    assert!(!text.contains(url_secret));
+    assert!(!text.contains("header-secret-never-leak"));
 }
