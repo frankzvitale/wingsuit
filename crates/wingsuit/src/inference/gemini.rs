@@ -639,7 +639,7 @@ const fn execution_status_str(status: ActionExecutionStatus) -> &'static str {
 fn annotate_screen_declaration() -> Value {
     json!({
         "name": "annotate_screen",
-        "description": "Draw a non-intrusive visual annotation or clarifying question on the user's overlay (0..=999 coordinates).",
+        "description": "Draw a non-intrusive visual annotation or clarifying question on the user's overlay (0..=999 coordinates). Use left/top/right/bottom for highlight_box, x/y for pointer_callout, text for text_banner, and question for question_prompt.",
         "parameters": {
             "type": "OBJECT",
             "properties": {

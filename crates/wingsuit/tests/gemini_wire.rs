@@ -279,6 +279,27 @@ fn parses_gemini_4_scroll_type_and_hotkey_actions() {
     );
 }
 
+#[test]
+fn highlight_box_falls_back_to_centered_xy_when_bounds_omitted() {
+    let raw = r#"{
+        "candidates": [{
+            "content": {
+                "parts": [
+                    {"functionCall": {"name": "annotate_screen", "args": {"kind": "highlight_box", "x": 500, "y": 500, "label": "Center"}}}
+                ]
+            }
+        }]
+    }"#;
+    let parsed = parse_gemini_response(raw).expect("valid centered highlight box");
+    assert_eq!(
+        parsed.annotations,
+        vec![Annotation::HighlightBox {
+            region: ViewportRect::new(440, 460, 560, 540).expect("rect"),
+            label: Some("Center".into()),
+        }]
+    );
+}
+
 fn sample_turn_request() -> TurnRequest {
     TurnRequest {
         instruction: "highlight center".into(),

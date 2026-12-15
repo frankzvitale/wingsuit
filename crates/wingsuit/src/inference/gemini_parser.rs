@@ -277,13 +277,7 @@ fn parse_annotation(args: &Value) -> Result<Annotation, PortError> {
         .ok_or_else(|| PortError::new("gemini", "annotate_screen missing kind"))?;
     match kind.as_str() {
         "highlight_box" => Ok(Annotation::HighlightBox {
-            region: ViewportRect::new(
-                u16_arg(args, "left")?,
-                u16_arg(args, "top")?,
-                u16_arg(args, "right")?,
-                u16_arg(args, "bottom")?,
-            )
-            .map_err(|err| PortError::new("gemini", err.to_string()))?,
+            region: parse_highlight_rect(args)?,
             label: string_arg(args, "label"),
         }),
         "pointer_callout" => Ok(Annotation::PointerCallout {
@@ -311,6 +305,36 @@ fn parse_annotation(args: &Value) -> Result<Annotation, PortError> {
             format!("unsupported annotation kind: {other}"),
         )),
     }
+}
+
+fn parse_highlight_rect(args: &Value) -> Result<ViewportRect, PortError> {
+    if args.get("left").is_some()
+        && args.get("top").is_some()
+        && args.get("right").is_some()
+        && args.get("bottom").is_some()
+    {
+        return ViewportRect::new(
+            u16_arg(args, "left")?,
+            u16_arg(args, "top")?,
+            u16_arg(args, "right")?,
+            u16_arg(args, "bottom")?,
+        )
+        .map_err(|err| PortError::new("gemini", err.to_string()));
+    }
+
+    let center = point_from_args(args, "x", "y")?;
+    let half_w = u16::try_from(u32_arg(args, "width").unwrap_or(120) / 2)
+        .unwrap_or(60)
+        .max(1);
+    let half_h = u16::try_from(u32_arg(args, "height").unwrap_or(80) / 2)
+        .unwrap_or(40)
+        .max(1);
+    let left = center.x().saturating_sub(half_w).min(998);
+    let top = center.y().saturating_sub(half_h).min(998);
+    let right = center.x().saturating_add(half_w).max(left + 1).min(999);
+    let bottom = center.y().saturating_add(half_h).max(top + 1).min(999);
+    ViewportRect::new(left, top, right, bottom)
+        .map_err(|err| PortError::new("gemini", err.to_string()))
 }
 
 fn parse_button(args: &Value) -> MouseButton {
