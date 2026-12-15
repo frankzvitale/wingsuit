@@ -15,8 +15,8 @@ so `devenv test` gives the same verdict on every machine.
 ## How it is built
 
 ```text
-package checkPhase   workspace tests run inside the Nix build
-flake checks         checks.<system>.wingsuit = packages.<system>.default
+crane artifacts      buildDepsOnly caches workspace dependencies once
+flake checks         wingsuit, wingsuit-clippy, wingsuit-nextest, wingsuit-doctest, wingsuit-deny
 lib.gate             linkFarm of every check: one installable
 nix-checks           nix build lib.gate (working tree, or a given commit)
 ```
@@ -29,6 +29,9 @@ Enter `devenv shell` once to install the pre-commit and pre-push hooks:
   (`treefmt`, `clippy`, `cargo-deny`, `rumdl`, `deadnix`, `statix`,
   `actionlint`, `zizmor`, `shellcheck`, `yamllint`, `tombi`, `gitleaks`,
   and `convco` commit messages).
+- In `devenv test`, `git-hooks` runs tree-level linters
+  and `nix:checks` runs every Rust check once via `crane`.
+  This avoids compiling workspace dependencies twice.
 - At push, `nix-checks` builds `lib.gate` from the pushed commit
   (`PRE_COMMIT_TO_REF`), ensuring untracked files cannot hide broken builds.
 
