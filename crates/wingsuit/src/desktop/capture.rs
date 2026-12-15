@@ -28,8 +28,8 @@ use pw::spa::pod::serialize::PodSerializer;
 use pw::spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value};
 use pw::spa::sys as spa_sys;
 use pw::spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Id, Rectangle};
-use pw::stream::{Stream, StreamBox, StreamFlags};
-use tracing::instrument;
+use pw::stream::{Stream, StreamBox, StreamFlags, StreamState};
+use tracing::{debug, instrument, warn};
 use wingsuit_core::{Frame, PortError, ScreenCapture, ViewportPoint, ViewportRect};
 
 use crate::desktop::frame_encode::{
@@ -142,7 +142,7 @@ impl ScreenCapture for WaylandScreenCapture {
             .map_err(|_| PortError::new("capture", "frame slot lock poisoned"))?;
 
         let deadline = Instant::now() + FRAME_WAIT_TIMEOUT;
-        while !guard.fresh && !guard.closed {
+        while guard.raw.is_none() && !guard.closed {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(PortError::new(
@@ -154,7 +154,7 @@ impl ScreenCapture for WaylandScreenCapture {
                 .wait_timeout(guard, remaining)
                 .map_err(|_| PortError::new("capture", "frame slot condvar poisoned"))?;
             guard = next_guard;
-            if wait_res.timed_out() && !guard.fresh {
+            if wait_res.timed_out() && guard.raw.is_none() {
                 return Err(PortError::new(
                     "capture",
                     "timed out waiting for PipeWire desktop frame",
@@ -162,7 +162,7 @@ impl ScreenCapture for WaylandScreenCapture {
             }
         }
 
-        if let Some(raw) = guard.raw.as_ref().filter(|_| guard.fresh) {
+        if let Some(raw) = guard.raw.as_ref() {
             let encoded_bytes = encode_frame_jpeg(
                 &raw.bytes,
                 raw.width,
@@ -261,9 +261,17 @@ fn run_pipewire_loop(
     )
     .map_err(|err| PortError::new("capture", format!("PipeWire StreamBox: {err}")))?;
 
+    let state_slot = Arc::clone(slot);
     let process_slot = Arc::clone(slot);
     let _listener = stream
         .add_local_listener_with_user_data(StreamFormatState::default())
+        .state_changed(move |_stream, _fmt_state, old, new| {
+            debug!(?old, ?new, "PipeWire capture stream state changed");
+            if let StreamState::Error(msg) = new {
+                warn!(error = %msg, "PipeWire capture stream entered error state");
+                publish_error(&state_slot, format!("PipeWire stream error: {msg}"));
+            }
+        })
         .param_changed(on_param_changed)
         .process(move |stream, fmt_state| {
             on_process_frame(stream, fmt_state, &process_slot);
@@ -315,13 +323,21 @@ fn on_param_changed(stream: &Stream, state: &mut StreamFormatState, id: u32, par
     state.width = info.size().width;
     state.height = info.size().height;
     state.pixel_format = map_video_format(info.format());
+    debug!(
+        width = state.width,
+        height = state.height,
+        format = ?state.pixel_format,
+        "PipeWire capture format negotiated"
+    );
 
     if let Ok(params) = build_negotiation_pods() {
         let mut pods: Vec<&Pod> = params
             .iter()
             .filter_map(|bytes| Pod::from_bytes(bytes))
             .collect();
-        let _ = stream.update_params(&mut pods);
+        if let Err(err) = stream.update_params(&mut pods) {
+            warn!(error = %err, "PipeWire update_params failed");
+        }
     }
 }
 
@@ -458,9 +474,21 @@ fn build_video_format_pod() -> Result<Vec<u8>, PortError> {
                 value: Value::Choice(ChoiceValue::Fraction(Choice(
                     ChoiceFlags::empty(),
                     ChoiceEnum::Range {
-                        default: Fraction { num: 15, denom: 1 },
+                        default: Fraction { num: 0, denom: 1 },
                         min: Fraction { num: 0, denom: 1 },
-                        max: Fraction { num: 60, denom: 1 },
+                        max: Fraction { num: 240, denom: 1 },
+                    },
+                ))),
+            },
+            Property {
+                key: spa_sys::SPA_FORMAT_VIDEO_maxFramerate,
+                flags: PropertyFlags::empty(),
+                value: Value::Choice(ChoiceValue::Fraction(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Range {
+                        default: Fraction { num: 30, denom: 1 },
+                        min: Fraction { num: 1, denom: 1 },
+                        max: Fraction { num: 240, denom: 1 },
                     },
                 ))),
             },
@@ -469,24 +497,47 @@ fn build_video_format_pod() -> Result<Vec<u8>, PortError> {
     serialize_pod(&Value::Object(obj))
 }
 
+// Niri allocates 384x384 BGRA cursor metadata (~590 KiB); allow up to 4 MiB so
+// SPA_PARAM_Meta intersection succeeds on high-DPI compositors.
+const MAX_CURSOR_META_BYTES: i32 = 4 * 1024 * 1024;
+const DEFAULT_CURSOR_META_BYTES: i32 = 65_536;
+
 fn build_negotiation_pods() -> Result<Vec<Vec<u8>>, PortError> {
     let mem_fd = 1i32 << spa_sys::SPA_DATA_MemFd;
     let mem_ptr = 1i32 << spa_sys::SPA_DATA_MemPtr;
-    let mem_types = mem_fd | mem_ptr;
     let buffers_pod = serialize_pod(&Value::Object(Object {
         type_: spa_sys::SPA_TYPE_OBJECT_ParamBuffers,
         id: spa_sys::SPA_PARAM_Buffers,
-        properties: vec![Property {
-            key: spa_sys::SPA_PARAM_BUFFERS_dataType,
-            flags: PropertyFlags::empty(),
-            value: Value::Choice(ChoiceValue::Int(Choice(
-                ChoiceFlags::empty(),
-                ChoiceEnum::Flags {
-                    default: mem_types,
-                    flags: vec![mem_fd, mem_ptr],
-                },
-            ))),
-        }],
+        properties: vec![
+            Property {
+                key: spa_sys::SPA_PARAM_BUFFERS_buffers,
+                flags: PropertyFlags::empty(),
+                value: Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Range {
+                        default: 4,
+                        min: 2,
+                        max: 16,
+                    },
+                ))),
+            },
+            Property {
+                key: spa_sys::SPA_PARAM_BUFFERS_blocks,
+                flags: PropertyFlags::empty(),
+                value: Value::Int(1),
+            },
+            Property {
+                key: spa_sys::SPA_PARAM_BUFFERS_dataType,
+                flags: PropertyFlags::empty(),
+                value: Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Flags {
+                        default: mem_fd,
+                        flags: vec![mem_fd, mem_ptr],
+                    },
+                ))),
+            },
+        ],
     }))?;
 
     let damage_meta_pod = serialize_pod(&Value::Object(Object {
@@ -528,9 +579,9 @@ fn build_negotiation_pods() -> Result<Vec<Vec<u8>>, PortError> {
                 value: Value::Choice(ChoiceValue::Int(Choice(
                     ChoiceFlags::empty(),
                     ChoiceEnum::Range {
-                        default: 16_384,
+                        default: DEFAULT_CURSOR_META_BYTES,
                         min: 64,
-                        max: 65_536,
+                        max: MAX_CURSOR_META_BYTES,
                     },
                 ))),
             },
@@ -592,5 +643,26 @@ fn publish_error(slot: &Arc<(Mutex<FrameSlot>, Condvar)>, message: String) {
         guard.closed = true;
         guard.error = Some(message);
         cvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_format_and_negotiation_pods_serialize_cleanly() {
+        let format_bytes = build_video_format_pod().expect("format pod");
+        assert!(Pod::from_bytes(&format_bytes).is_some());
+
+        let neg_pods = build_negotiation_pods().expect("negotiation pods");
+        assert_eq!(neg_pods.len(), 3);
+        for bytes in &neg_pods {
+            assert!(Pod::from_bytes(bytes).is_some());
+        }
+        // Niri uses 384x384 BGRA cursor metadata (~590 KiB).
+        const {
+            assert!(MAX_CURSOR_META_BYTES >= 600_000);
+        }
     }
 }

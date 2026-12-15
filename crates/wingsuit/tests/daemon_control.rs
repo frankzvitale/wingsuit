@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::oneshot;
 use wingsuit::daemon::{ControlRequest, DaemonServer, send_control_request};
+use wingsuit::inference::DemoInference;
 use wingsuit_core::{
     Annotation, ArmingMode, DesktopAction, Frame, InferenceBackend, InputActuator, MouseButton,
     OverlaySurface, PortError, ProposedStep, ProviderSafetyHint, SafetyGate, ScreenCapture,
@@ -273,6 +274,56 @@ async fn abort_interrupts_inflight_inference_turn_immediately() {
         .expect("instruct reply");
     assert_eq!(instruct_reply.state, "paused_by_takeover");
     assert!(actuator.executed.lock().expect("lock").is_empty());
+
+    let _ = shutdown_tx.send(());
+    assert!(daemon_task.await.expect("daemon join").is_ok());
+}
+
+#[tokio::test]
+async fn demo_inference_previews_and_gates_confirmations_over_unix_socket() {
+    let socket = temp_socket_path("demo-mode");
+    let actuator = SharedActuator::default();
+    let overlay = SharedOverlay::default();
+    let mut daemon = DaemonServer::bind(
+        socket.clone(),
+        Session::new(ArmingMode::DryRun, SafetyGate::conservative()),
+        FakeCapture,
+        DemoInference::new(),
+        actuator.clone(),
+        overlay.clone(),
+    )
+    .expect("bind demo daemon");
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let daemon_task = tokio::spawn(async move { daemon.serve_until(shutdown_rx).await });
+
+    let preview = send_control_request(
+        &socket,
+        &ControlRequest::Instruct {
+            instruction: "highlight center".into(),
+        },
+    )
+    .await
+    .expect("preview reply");
+    assert!(preview.ok);
+    assert_eq!(preview.arming_mode, "DryRun");
+    assert!(actuator.executed.lock().expect("lock").is_empty());
+    assert!(overlay.last.lock().expect("lock").len() >= 3);
+
+    let confirm_req = send_control_request(
+        &socket,
+        &ControlRequest::Instruct {
+            instruction: "confirm sending message".into(),
+        },
+    )
+    .await
+    .expect("confirm prompt reply");
+    assert_eq!(confirm_req.state, "awaiting_confirmation");
+
+    let denied = send_control_request(&socket, &ControlRequest::Deny)
+        .await
+        .expect("deny reply");
+    assert_eq!(denied.state, "idle");
 
     let _ = shutdown_tx.send(());
     assert!(daemon_task.await.expect("daemon join").is_ok());

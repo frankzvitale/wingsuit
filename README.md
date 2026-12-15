@@ -52,34 +52,56 @@ binds {
 Automated tests run strictly against fake ports and recorded fixtures.
 To verify live on your Niri desktop:
 
-1. **Store your Gemini API key** (never commit or paste keys into logs/chat):
+1. **Check compositor protocols, ScreenCast portal, and Niri config**:
 
    ```bash
-   secretspec set GEMINI_API_KEY
+   nix run .#default -- doctor
+   ```
+
+   Verify `wayland`, `overlay` (`zwlr_layer_shell_v1`), `virtual-input`,
+   `screencast-portal`, and `niri-overlay-rule` report `[ok]`.
+
+2. **Test capture, overlay, confirmations, and Takeover offline with `--demo`**
+   (no API key):
+
+   ```bash
+   nix run .#default -- run --demo \
+     --instruction "Highlight the center of the screen"
+   ```
+
+   - Approve the `xdg-desktop-portal` ScreenCast dialog for one monitor.
+   - Confirm the click-through overlay renders `TextBanner`, `HighlightBox`,
+     and `PointerCallout` annotations without moving the cursor
+     or stealing focus.
+   - Send `"confirm demo action"` via stdin
+     or `wingsuit instruct "confirm demo"` to preview a `QuestionPrompt`
+     confirmation banner, then test `wingsuit confirm` and `wingsuit deny`.
+   - Press `Super+Escape` (or run `wingsuit abort`)
+     and confirm the overlay banner switches to `Paused: kill switch`,
+     `wingsuit status` reports `paused_by_takeover`,
+     and `wingsuit resume` returns to `idle`.
+
+3. **Store your Gemini API key** (never commit or paste keys into logs/chat):
+
+   ```bash
+   secretspec set GEMINI_API_KEY --profile live
    ```
 
    *(Alternatively, set `GEMINI_API_KEY_FILE=/run/secrets/...` on NixOS with
    `sops-nix`.)*
 
-2. **Start in dry-run preview mode** (no virtual pointer/keyboard bound):
+4. **Start in dry-run preview mode with live Gemini** (no virtual input bound):
 
    ```bash
    secretspec run --profile live -- nix run .#default -- run \
      --instruction "Highlight the active window title bar and click it"
    ```
 
-   - Approve the `xdg-desktop-portal` ScreenCast dialog for your monitor.
-   - Confirm the click-through overlay renders annotations
+   - Confirm the click-through overlay renders live Gemini annotations
      and `[dry-run]` callouts without moving the cursor or stealing focus.
    - Send additional instructions via stdin or `wingsuit instruct "..."`.
 
-3. **Verify instant Takeover and recovery**:
-   - Press `Super+Escape` (or run `wingsuit abort`)
-     and confirm the overlay banner switches to `Paused: kill switch`.
-   - Run `wingsuit status` to verify `paused_by_takeover`,
-     then `wingsuit resume` to return to `idle`.
-
-4. **Test armed actuation** (explicit opt-in):
+5. **Test armed actuation** (explicit opt-in):
 
    ```bash
    secretspec run --profile live -- nix run .#default -- run --armed
