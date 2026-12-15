@@ -421,3 +421,73 @@ fn emit_control_result(result: Result<ControlReply, PortError>) {
         Err(err) => eprintln!("error: {err}"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::{Cli, CliThinkingLevel, Command, PlannerChoice, resolve_planner};
+    use crate::inference::{GeminiToolMode, ThinkingLevel};
+
+    #[test]
+    fn parses_model_thinking_level_and_computer_use_flags() {
+        let cli = Cli::try_parse_from([
+            "wingsuit",
+            "run",
+            "--model",
+            "gemini-4-hydrogen",
+            "--thinking-level",
+            "xhigh",
+            "--computer-use",
+        ])
+        .expect("valid CLI flags");
+
+        let Some(Command::Run {
+            demo,
+            model,
+            thinking_level,
+            computer_use,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected Run subcommand");
+        };
+        assert!(!demo);
+        assert!(matches!(thinking_level, Some(CliThinkingLevel::Xhigh)));
+
+        let PlannerChoice::Gemini {
+            model,
+            tool_mode,
+            thinking_level,
+        } = resolve_planner(demo, model, thinking_level, computer_use)
+        else {
+            panic!("expected Gemini planner");
+        };
+        assert_eq!(model, "gemini-4-hydrogen");
+        assert_eq!(tool_mode, GeminiToolMode::ComputerUse);
+        assert_eq!(thinking_level, Some(ThinkingLevel::XHigh));
+    }
+
+    #[test]
+    fn resolves_default_thinking_level_from_model_and_honors_demo_flag() {
+        let PlannerChoice::Gemini {
+            tool_mode,
+            thinking_level,
+            ..
+        } = resolve_planner(false, "gemini-4-hydrogen".into(), None, false)
+        else {
+            panic!("expected Gemini planner");
+        };
+        assert_eq!(tool_mode, GeminiToolMode::DirectFunctions);
+        assert_eq!(thinking_level, Some(ThinkingLevel::Low));
+
+        let PlannerChoice::Demo = resolve_planner(
+            true,
+            "gemini-4-hydrogen".into(),
+            Some(CliThinkingLevel::High),
+            true,
+        ) else {
+            panic!("expected Demo planner");
+        };
+    }
+}

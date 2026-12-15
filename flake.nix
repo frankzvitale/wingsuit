@@ -85,14 +85,14 @@
           featureFlags = lib.optionalString cudaSupport " --features cuda";
           args = craneCtx.commonArgs // {
             inherit pname;
-            cargoExtraArgs = lib.optionalString cudaSupport "--features cuda";
+            cargoExtraArgs = if cudaSupport then "--locked -p wingsuit --features cuda" else "--locked";
           };
           cargoArtifacts = craneCtx.craneLib.buildDepsOnly args;
           package = craneCtx.craneLib.buildPackage (
             args
             // {
               inherit cargoArtifacts;
-              cargoExtraArgs = "-p wingsuit${featureFlags}";
+              cargoExtraArgs = "--locked -p wingsuit${featureFlags}";
               doCheck = false;
               meta = {
                 description = "Low-latency desktop control and overlay daemon for Wayland Linux";

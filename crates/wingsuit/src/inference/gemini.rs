@@ -70,11 +70,12 @@ pub enum GeminiToolMode {
 
 /// Selects the fastest supported [`ThinkingLevel`] for a given Gemini model slug.
 pub fn default_thinking_level_for_model(model: &str) -> Option<ThinkingLevel> {
-    if model.starts_with("gemini-2.5") {
+    if model.starts_with("gemini-2.") || model.starts_with("gemini-1.") {
         None
     } else if model.starts_with("gemini-4")
         || model.starts_with("gemini-3.7")
         || model.starts_with("gemini-3.8")
+        || model.contains("-pro")
     {
         Some(ThinkingLevel::Low)
     } else {
@@ -117,7 +118,7 @@ impl Default for GeminiConfig {
             base_url: DEFAULT_GEMINI_BASE_URL.into(),
             model: DEFAULT_GEMINI_MODEL.into(),
             tool_mode: GeminiToolMode::DirectFunctions,
-            thinking_level: Some(ThinkingLevel::Minimal),
+            thinking_level: default_thinking_level_for_model(DEFAULT_GEMINI_MODEL),
             connect_timeout: Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
         }
