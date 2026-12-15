@@ -7,7 +7,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use wingsuit::inference::SecretKey;
 use wingsuit::inference::gemini::{
-    GeminiClient, GeminiConfig, build_gemini_request_body, extract_gemini_error_message,
+    GeminiClient, GeminiConfig, GeminiToolMode, ThinkingLevel, build_gemini_request_body,
+    build_gemini_request_body_with_config, default_thinking_level_for_model,
+    extract_gemini_error_message,
 };
 use wingsuit::inference::gemini_parser::parse_gemini_response;
 use wingsuit_core::{
@@ -104,10 +106,112 @@ fn request_body_uses_inline_jpeg_and_includes_safety_acknowledgement() {
         "\"name\":\"click_at\"",
         "\"safety_acknowledgement\":true",
         "\"annotate_screen\"",
+        "\"thinkingLevel\":\"minimal\"",
     ] {
         assert!(serialized.contains(expected), "missing {expected}");
     }
     assert!(!serialized.contains("fileUri"));
+    assert!(!serialized.contains("\"computerUse\""));
+}
+
+#[test]
+fn computer_use_mode_includes_server_tool_and_configured_thinking_level() {
+    let config = GeminiConfig {
+        model: "gemini-4-hydrogen".into(),
+        tool_mode: GeminiToolMode::ComputerUse,
+        thinking_level: default_thinking_level_for_model("gemini-4-hydrogen"),
+        ..GeminiConfig::default()
+    };
+    let serialized =
+        build_gemini_request_body_with_config(&sample_turn_request(), &config).to_string();
+    assert!(serialized.contains("\"computerUse\""));
+    assert!(serialized.contains("\"ENVIRONMENT_DESKTOP\""));
+    assert!(serialized.contains("\"thinkingLevel\":\"low\""));
+    assert!(serialized.contains("\"annotate_screen\""));
+}
+
+#[test]
+fn selects_fastest_supported_thinking_level_per_model_family() {
+    assert_eq!(
+        default_thinking_level_for_model("gemini-3-flash-preview"),
+        Some(ThinkingLevel::Minimal)
+    );
+    assert_eq!(
+        default_thinking_level_for_model("gemini-3.6-flash"),
+        Some(ThinkingLevel::Minimal)
+    );
+    assert_eq!(
+        default_thinking_level_for_model("gemini-4-hydrogen"),
+        Some(ThinkingLevel::Low)
+    );
+    assert_eq!(
+        default_thinking_level_for_model("gemini-3.8-flash"),
+        Some(ThinkingLevel::Low)
+    );
+    assert_eq!(
+        default_thinking_level_for_model("gemini-2.5-computer-use-preview-10-2025"),
+        None
+    );
+}
+
+#[test]
+fn parses_gemini_4_desktop_action_names() {
+    let raw = r#"{
+        "candidates": [{
+            "content": {
+                "parts": [
+                    {"functionCall": {"name": "click", "args": {"x": 500, "y": 500, "intent": "Center click"}}},
+                    {"functionCall": {"name": "right_click", "args": {"x": 200, "y": 300, "intent": "Context menu"}}},
+                    {"functionCall": {"name": "double_click", "args": {"x": 250, "y": 350, "intent": "Open item"}}},
+                    {"functionCall": {"name": "mouse_move", "args": {"x": 100, "y": 100, "intent": "Hover corner"}}},
+                    {"functionCall": {"name": "type", "args": {"text": "hello", "press_enter": true, "intent": "Type greeting"}}},
+                    {"functionCall": {"name": "key", "args": {"key": "Control+c", "intent": "Copy"}}}
+                ]
+            }
+        }]
+    }"#;
+    let parsed = parse_gemini_response(raw).expect("valid gemini 4 response");
+    assert_eq!(parsed.steps.len(), 6);
+    assert_eq!(
+        parsed.steps[0].action,
+        DesktopAction::Click {
+            at: ViewportPoint::new(500, 500).expect("point"),
+            button: MouseButton::Left,
+        }
+    );
+    assert_eq!(
+        parsed.steps[1].action,
+        DesktopAction::Click {
+            at: ViewportPoint::new(200, 300).expect("point"),
+            button: MouseButton::Right,
+        }
+    );
+    assert_eq!(
+        parsed.steps[2].action,
+        DesktopAction::DoubleClick {
+            at: ViewportPoint::new(250, 350).expect("point"),
+            button: MouseButton::Left,
+        }
+    );
+    assert_eq!(
+        parsed.steps[3].action,
+        DesktopAction::Move {
+            to: ViewportPoint::new(100, 100).expect("point"),
+        }
+    );
+    assert_eq!(
+        parsed.steps[4].action,
+        DesktopAction::TypeText {
+            text: "hello".into(),
+            press_enter: true,
+        }
+    );
+    assert_eq!(
+        parsed.steps[5].action,
+        DesktopAction::KeyCombination {
+            keys: vec!["Control".into(), "c".into()],
+        }
+    );
 }
 
 fn sample_turn_request() -> TurnRequest {

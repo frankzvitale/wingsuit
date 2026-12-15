@@ -119,25 +119,35 @@ fn parse_safety_hint(args: &Value) -> ProviderSafetyHint {
 
 fn parse_actions(name: &str, args: &Value) -> Result<Vec<DesktopAction>, PortError> {
     match name {
-        "click_at" => Ok(vec![DesktopAction::Click {
+        "click_at" | "click" | "left_click" => Ok(vec![DesktopAction::Click {
             at: point_from_args(args, "x", "y")?,
             button: parse_button(args),
         }]),
-        "double_click_at" => Ok(vec![DesktopAction::DoubleClick {
+        "right_click" => Ok(vec![DesktopAction::Click {
+            at: point_from_args(args, "x", "y")?,
+            button: MouseButton::Right,
+        }]),
+        "middle_click" => Ok(vec![DesktopAction::Click {
+            at: point_from_args(args, "x", "y")?,
+            button: MouseButton::Middle,
+        }]),
+        "double_click_at" | "double_click" => Ok(vec![DesktopAction::DoubleClick {
             at: point_from_args(args, "x", "y")?,
             button: parse_button(args),
         }]),
-        "hover_at" => Ok(vec![DesktopAction::Move {
+        "hover_at" | "mouse_move" | "move" | "move_mouse" => Ok(vec![DesktopAction::Move {
             to: point_from_args(args, "x", "y")?,
         }]),
-        "drag_and_drop" => Ok(vec![DesktopAction::Drag {
+        "drag_and_drop" | "left_click_drag" | "drag" => Ok(vec![DesktopAction::Drag {
             from: point_from_args(args, "x", "y")?,
             to: point_from_args(args, "destination_x", "destination_y")?,
             button: parse_button(args),
         }]),
-        "scroll_at" | "scroll_document" => Ok(vec![parse_scroll(args)?]),
-        "type_text_at" => parse_type_text(args),
-        "key_combination" => Ok(vec![parse_key_combination(args)?]),
+        "scroll_at" | "scroll_document" | "scroll" => Ok(vec![parse_scroll(args)?]),
+        "type_text_at" | "type_text" | "type" => parse_type_text(args),
+        "key_combination" | "key" | "press_key" | "hotkey" => {
+            Ok(vec![parse_key_combination(args)?])
+        }
         "wait_5_seconds" => Ok(vec![DesktopAction::Wait { millis: 5_000 }]),
         "wait" => Ok(vec![DesktopAction::Wait {
             millis: u32_arg(args, "millis").unwrap_or(1_000),
@@ -187,6 +197,7 @@ fn parse_scroll(args: &Value) -> Result<DesktopAction, PortError> {
 
 fn parse_key_combination(args: &Value) -> Result<DesktopAction, PortError> {
     let raw = string_arg(args, "keys")
+        .or_else(|| string_arg(args, "key"))
         .ok_or_else(|| PortError::new("gemini", "key_combination missing keys"))?;
     let keys: Vec<String> = raw
         .split('+')

@@ -10,7 +10,7 @@ use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use tokio::sync::{oneshot, watch};
 use wingsuit_core::{
     ArmingMode, DesktopAction, InferenceBackend, InputActuator, PortError, SafetyGate, Session,
@@ -25,8 +25,31 @@ use crate::daemon::{
 use crate::desktop::{WaylandOverlay, WaylandScreenCapture, WaylandVirtualInput};
 use crate::doctor::run_live_doctor;
 use crate::inference::{
-    DemoInference, GeminiClient, GeminiConfig, SecretKey, gemini::DEFAULT_GEMINI_MODEL,
+    DemoInference, GeminiClient, GeminiConfig, GeminiToolMode, SecretKey, ThinkingLevel,
+    default_thinking_level_for_model, gemini::DEFAULT_GEMINI_MODEL,
 };
+
+/// CLI thinking-level flag mapping to [`ThinkingLevel`].
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliThinkingLevel {
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+}
+
+impl From<CliThinkingLevel> for ThinkingLevel {
+    fn from(value: CliThinkingLevel) -> Self {
+        match value {
+            CliThinkingLevel::Minimal => Self::Minimal,
+            CliThinkingLevel::Low => Self::Low,
+            CliThinkingLevel::Medium => Self::Medium,
+            CliThinkingLevel::High => Self::High,
+            CliThinkingLevel::Xhigh => Self::XHigh,
+        }
+    }
+}
 
 /// Wingsuit — low-latency desktop control and overlay daemon for Wayland Linux.
 #[derive(Debug, Parser)]
@@ -61,9 +84,17 @@ pub enum Command {
         #[arg(long)]
         instruction: Option<String>,
 
-        /// Gemini model identifier (default: `gemini-4-hydrogen`).
+        /// Gemini model identifier (default: `gemini-3-flash-preview`).
         #[arg(long, default_value = DEFAULT_GEMINI_MODEL)]
         model: String,
+
+        /// Reasoning depth (`minimal`, `low`, `medium`, `high`, `xhigh`); defaults to fastest supported by `--model`.
+        #[arg(long, value_enum)]
+        thinking_level: Option<CliThinkingLevel>,
+
+        /// Opt into Google's server-side `computerUse` tool instead of fast direct function declarations.
+        #[arg(long)]
+        computer_use: bool,
 
         /// Disable the `wlr-layer-shell` overlay even when available.
         #[arg(long)]
@@ -126,7 +157,11 @@ impl InferenceBackend for LiveInference {
 
 enum PlannerChoice {
     Demo,
-    Gemini { model: String },
+    Gemini {
+        model: String,
+        tool_mode: GeminiToolMode,
+        thinking_level: Option<ThinkingLevel>,
+    },
 }
 
 struct RunOptions {
@@ -154,6 +189,8 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
             demo,
             instruction,
             model,
+            thinking_level,
+            computer_use,
             no_overlay,
         }) => {
             let arming = if armed {
@@ -161,11 +198,7 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
             } else {
                 ArmingMode::DryRun
             };
-            let planner = if demo {
-                PlannerChoice::Demo
-            } else {
-                PlannerChoice::Gemini { model }
-            };
+            let planner = resolve_planner(demo, model, thinking_level, computer_use);
             run_live_daemon(RunOptions {
                 socket,
                 arming,
@@ -176,6 +209,30 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
             .await
         }
         Some(cmd) => send_and_format(&socket, &into_control_request(cmd)).await,
+    }
+}
+
+fn resolve_planner(
+    demo: bool,
+    model: String,
+    thinking_level: Option<CliThinkingLevel>,
+    computer_use: bool,
+) -> PlannerChoice {
+    if demo {
+        return PlannerChoice::Demo;
+    }
+    let resolved_thinking = thinking_level
+        .map(ThinkingLevel::from)
+        .or_else(|| default_thinking_level_for_model(&model));
+    let tool_mode = if computer_use {
+        GeminiToolMode::ComputerUse
+    } else {
+        GeminiToolMode::DirectFunctions
+    };
+    PlannerChoice::Gemini {
+        model,
+        tool_mode,
+        thinking_level: resolved_thinking,
     }
 }
 
@@ -242,11 +299,17 @@ fn build_live_inference(
 ) -> Result<LiveInference, PortError> {
     match planner {
         PlannerChoice::Demo => Ok(LiveInference::Demo(DemoInference::new())),
-        PlannerChoice::Gemini { model } => {
+        PlannerChoice::Gemini {
+            model,
+            tool_mode,
+            thinking_level,
+        } => {
             let api_key = SecretKey::from_env_or_file("GEMINI_API_KEY", "GEMINI_API_KEY_FILE")?;
             let client = GeminiClient::new(
                 GeminiConfig {
                     model,
+                    tool_mode,
+                    thinking_level,
                     ..GeminiConfig::default()
                 },
                 api_key,
