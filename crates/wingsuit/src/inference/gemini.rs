@@ -159,7 +159,11 @@ impl GeminiClient {
         );
 
         if !status.is_success() {
-            return Err(format_http_status_error(status, &body));
+            return Err(format_http_status_error(
+                status,
+                &body,
+                self.api_key.expose(),
+            ));
         }
 
         parse_gemini_response(&body)
@@ -220,15 +224,15 @@ async fn wait_until_cancelled(rx: &mut watch::Receiver<bool>) {
 }
 
 fn format_reqwest_error(action: &str, err: reqwest::Error) -> String {
-    let kind = if err.is_timeout() {
-        "timed out"
+    let qualifier = if err.is_timeout() {
+        " (timed out)"
     } else if err.is_connect() {
-        "connect failed"
+        " (connect failed)"
     } else {
-        "request failed"
+        ""
     };
     let sanitized = err.without_url();
-    let mut out = format!("{action} ({kind}): {sanitized}");
+    let mut out = format!("{action}{qualifier}: {sanitized}");
     let mut source = sanitized.source();
     while let Some(cause) = source {
         let _ = write!(out, ": {cause}");
@@ -237,12 +241,22 @@ fn format_reqwest_error(action: &str, err: reqwest::Error) -> String {
     out
 }
 
-fn format_http_status_error(status: reqwest::StatusCode, body: &str) -> PortError {
+fn format_http_status_error(status: reqwest::StatusCode, body: &str, api_key: &str) -> PortError {
     let code = status.as_u16();
     match extract_gemini_error_message(body) {
-        Some(detail) => PortError::new("gemini", format!("HTTP {code} from Gemini API: {detail}")),
+        Some(detail) => {
+            let redacted = redact_secret(&detail, api_key);
+            PortError::new("gemini", format!("HTTP {code} from Gemini API: {redacted}"))
+        }
         None => PortError::new("gemini", format!("HTTP {code} from Gemini API")),
     }
+}
+
+fn redact_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        return text.to_owned();
+    }
+    text.replace(secret, "[REDACTED]")
 }
 
 /// Extracts a sanitized, bounded `error.message` summary from a Gemini JSON error response.

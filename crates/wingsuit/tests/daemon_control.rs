@@ -2,7 +2,7 @@
 //! with fake ports (zero live desktop injection or live network calls).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -334,13 +334,13 @@ struct CancellableInference {
     runtime: tokio::runtime::Handle,
     cancel_rx: watch::Receiver<bool>,
     started_tx: Option<oneshot::Sender<()>>,
-    block_first_turn: Arc<AtomicBool>,
+    block_first_turn: bool,
     response: TurnResponse,
 }
 
 impl InferenceBackend for CancellableInference {
     fn plan_turn(&mut self, _request: &TurnRequest) -> Result<TurnResponse, PortError> {
-        if self.block_first_turn.swap(false, Ordering::SeqCst) {
+        if std::mem::replace(&mut self.block_first_turn, false) {
             if let Some(tx) = self.started_tx.take() {
                 let _ = tx.send(());
             }
@@ -371,7 +371,7 @@ async fn shutdown_cancels_inflight_inference_immediately() {
             runtime: tokio::runtime::Handle::current(),
             cancel_rx,
             started_tx: Some(started_tx),
-            block_first_turn: Arc::new(AtomicBool::new(true)),
+            block_first_turn: true,
             response: sample_click_response(ProviderSafetyHint::Regular),
         },
         actuator,
@@ -421,7 +421,7 @@ async fn abort_cancels_inflight_turn_and_resume_clears_cancel_for_next_turn() {
             runtime: tokio::runtime::Handle::current(),
             cancel_rx: cancel_rx.clone(),
             started_tx: Some(started_tx),
-            block_first_turn: Arc::new(AtomicBool::new(true)),
+            block_first_turn: true,
             response: sample_click_response(ProviderSafetyHint::Regular),
         },
         actuator,

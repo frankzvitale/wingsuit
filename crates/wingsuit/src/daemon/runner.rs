@@ -34,7 +34,6 @@ impl InputActuator for DryRunNoopActuator {
 
 struct CancelState {
     pending_abort_reason: Option<String>,
-    aborted: bool,
     shutdown: bool,
 }
 
@@ -50,7 +49,6 @@ impl SharedState {
             snapshot: Mutex::new(snapshot),
             cancel: Mutex::new(CancelState {
                 pending_abort_reason: None,
-                aborted: false,
                 shutdown: false,
             }),
             cancel_tx,
@@ -60,9 +58,8 @@ impl SharedState {
     fn record_abort(&self, reason: String) -> ControlReply {
         if let Ok(mut cancel) = self.cancel.lock() {
             cancel.pending_abort_reason = Some(reason.clone());
-            cancel.aborted = true;
-            let _ = self.cancel_tx.send(true);
         }
+        let _ = self.cancel_tx.send(true);
 
         let arming_mode = if let Ok(mut snap) = self.snapshot.lock() {
             snap.phase = SessionPhase::PausedByTakeover;
@@ -83,8 +80,12 @@ impl SharedState {
     fn record_shutdown(&self) {
         if let Ok(mut cancel) = self.cancel.lock() {
             cancel.shutdown = true;
-            let _ = self.cancel_tx.send(true);
         }
+        let _ = self.cancel_tx.send(true);
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.cancel.lock().map_or(true, |cancel| cancel.shutdown)
     }
 
     fn take_abort_reason(&self) -> Option<String> {
@@ -97,7 +98,6 @@ impl SharedState {
     fn clear_abort_for_resume(&self) {
         if let Ok(mut cancel) = self.cancel.lock() {
             cancel.pending_abort_reason = None;
-            cancel.aborted = false;
             let _ = self.cancel_tx.send(cancel.shutdown);
         }
     }
@@ -158,15 +158,13 @@ where
 {
     fn run(mut self, rx: &mpsc::Receiver<WorkerCommand>) {
         while let Ok(cmd) = rx.recv() {
-            match cmd {
-                WorkerCommand::Shutdown => {
-                    let _ = self.overlay.clear();
-                    break;
-                }
-                WorkerCommand::Request { request, reply_tx } => {
-                    let reply = self.handle_request(request);
-                    let _ = reply_tx.send(reply);
-                }
+            if self.shared.is_shutdown() || matches!(cmd, WorkerCommand::Shutdown) {
+                let _ = self.overlay.clear();
+                break;
+            }
+            if let WorkerCommand::Request { request, reply_tx } = cmd {
+                let reply = self.handle_request(request);
+                let _ = reply_tx.send(reply);
             }
         }
     }
@@ -380,8 +378,14 @@ where
                     return Ok(());
                 }
                 accepted = self.listener.accept() => {
-                    let (stream, _) = accepted
-                        .map_err(|err| PortError::new("control", format!("accept failed: {err}")))?;
+                    let (stream, _) = match accepted {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            self.shared.record_shutdown();
+                            let _ = cmd_tx.send(WorkerCommand::Shutdown);
+                            return Err(PortError::new("control", format!("accept failed: {err}")));
+                        }
+                    };
                     let tx = cmd_tx.clone();
                     let shared = Arc::clone(&self.shared);
                     tokio::spawn(async move {
@@ -499,5 +503,37 @@ fn format_outcome(outcome: &SessionOutcome) -> String {
         }
         SessionOutcome::Blocked { reason } => format!("blocked: {reason}"),
         SessionOutcome::PausedByTakeover { reason } => format!("paused by takeover: {reason}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::watch;
+    use wingsuit_core::{ArmingMode, SafetyGate, Session};
+
+    use super::SharedState;
+
+    #[test]
+    fn resume_clears_abort_cancel_but_preserves_sticky_shutdown() {
+        let session = Session::new(ArmingMode::DryRun, SafetyGate::standard());
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let shared = SharedState::new(session.snapshot(), cancel_tx);
+
+        let _ = shared.record_abort("Super+Escape".into());
+        assert!(*cancel_rx.borrow());
+        assert!(!shared.is_shutdown());
+
+        shared.clear_abort_for_resume();
+        assert!(!*cancel_rx.borrow());
+
+        shared.record_shutdown();
+        assert!(*cancel_rx.borrow());
+        assert!(shared.is_shutdown());
+
+        shared.clear_abort_for_resume();
+        assert!(
+            *cancel_rx.borrow(),
+            "shutdown cancellation must stay sticky across resume"
+        );
     }
 }
