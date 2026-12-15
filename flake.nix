@@ -130,8 +130,9 @@
       checks = forAllSystems (
         system:
         let
+          pkgs = mkPkgs { inherit system; };
           cpu = mkPackageSet {
-            pkgs = mkPkgs { inherit system; };
+            inherit pkgs;
             cudaSupport = false;
           };
           workspaceArgs = cpu.commonArgs // {
@@ -150,6 +151,7 @@
           wingsuit-nextest = cpu.craneLib.cargoNextest (
             workspaceArgs
             // {
+              SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
               cargoNextestExtraArgs = "--workspace --profile ci";
             }
           );

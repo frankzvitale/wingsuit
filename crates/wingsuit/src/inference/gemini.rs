@@ -96,7 +96,10 @@ impl GeminiClient {
             .timeout(config.timeout)
             .build()
             .map_err(|err| {
-                PortError::new("gemini", format!("failed to build HTTP client: {err}"))
+                PortError::new(
+                    "gemini",
+                    format_reqwest_error("failed to build HTTP client", err),
+                )
             })?;
         Ok(Self {
             config,
