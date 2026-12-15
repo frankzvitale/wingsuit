@@ -1,8 +1,8 @@
 //! Wayland `xdg-desktop-portal` `ScreenCast` + PipeWire capture adapter
 //! (`SPA_DATA_DmaBuf` via EGL/GLES2 with automatic `SPA_DATA_MemFd` fallback).
 //!
-//! Keeps at most one reusable raw compositor frame strictly in RAM and encodes JPEG lazily
-//! only when [`ScreenCapture::next_frame`] is requested, avoiding per-vblank CPU overhead.
+//! Keeps a reusable in-RAM pixel slot (swapped without full-frame copies on the DMA-BUF path)
+//! and encodes JPEG lazily only when [`ScreenCapture::next_frame`] is requested.
 
 use std::io::Cursor;
 use std::os::fd::OwnedFd;
@@ -35,7 +35,7 @@ use tracing::{debug, instrument, warn};
 use wingsuit_core::{Frame, PortError, ScreenCapture, ViewportPoint, ViewportRect};
 
 use crate::desktop::dmabuf_egl::{
-    DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_XRGB8888, DmaBufPlane,
+    DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_XRGB8888, DmaBufImageDesc, DmaBufPlane,
     EglDmaBufImporter, drm_fourcc_for_pixel_format,
 };
 use crate::desktop::frame_encode::{
@@ -356,17 +356,21 @@ fn on_param_changed(stream: &Stream, state: &mut StreamFormatState, id: u32, par
     state.height = info.size().height;
     state.pixel_format = map_video_format(info.format());
     state.dmabuf_modifier = (modifier_state == ModifierState::Fixated).then(|| info.modifier());
-    let use_dmabuf = state.dmabuf_modifier.is_some();
+    let transport = if state.dmabuf_modifier.is_some() {
+        BufferTransport::DmaBuf
+    } else {
+        BufferTransport::SharedMemory
+    };
     debug!(
         width = state.width,
         height = state.height,
         format = ?state.pixel_format,
-        dmabuf = use_dmabuf,
+        ?transport,
         modifier = ?state.dmabuf_modifier,
         "PipeWire capture format negotiated"
     );
 
-    if let Ok(params) = build_negotiation_pods(use_dmabuf) {
+    if let Ok(params) = build_negotiation_pods(transport) {
         let mut pods: Vec<&Pod> = params
             .iter()
             .filter_map(|bytes| Pod::from_bytes(bytes))
@@ -375,6 +379,12 @@ fn on_param_changed(stream: &Stream, state: &mut StreamFormatState, id: u32, par
             warn!(error = %err, "PipeWire update_params failed");
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BufferTransport {
+    DmaBuf,
+    SharedMemory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,16 +433,18 @@ fn on_process_frame(
     let Some((raw, stride)) = extract_raw_slice(&mut buffer, state.width) else {
         return;
     };
-    publish_raw_frame(
+    publish_shm_frame(
         slot,
-        state.width,
-        state.height,
-        state.pixel_format,
+        FrameMeta {
+            width: state.width,
+            height: state.height,
+            stride,
+            pixel_format: state.pixel_format,
+            timestamp_ms,
+            cursor,
+            damage,
+        },
         raw,
-        stride,
-        timestamp_ms,
-        cursor,
-        damage,
     );
 }
 
@@ -451,30 +463,30 @@ fn handle_dmabuf_frame(
     let Some(egl) = state.egl.as_mut() else {
         return;
     };
-    let fourcc = drm_fourcc_for_pixel_format(state.pixel_format);
-    let modifier = state.dmabuf_modifier.unwrap_or(DRM_FORMAT_MOD_INVALID);
-    if let Err(err) = egl.import_and_read_rgba(
-        state.width,
-        state.height,
-        fourcc,
-        modifier,
-        &planes,
-        &mut state.scratch_rgba,
-    ) {
+    let desc = DmaBufImageDesc {
+        width: state.width,
+        height: state.height,
+        fourcc: drm_fourcc_for_pixel_format(state.pixel_format),
+        modifier: state.dmabuf_modifier.unwrap_or(DRM_FORMAT_MOD_INVALID),
+        planes: &planes,
+    };
+    if let Err(err) = egl.import_and_read_rgba(&desc, &mut state.scratch_rgba) {
         warn!(error = %err, "EGL DMA-BUF frame import failed");
         return;
     }
     let stride = usize::try_from(state.width).unwrap_or(0).saturating_mul(4);
-    publish_raw_frame(
+    publish_swapped_frame(
         slot,
-        state.width,
-        state.height,
-        RawPixelFormat::Rgba,
-        &state.scratch_rgba,
-        stride,
-        timestamp_ms,
-        cursor,
-        damage,
+        FrameMeta {
+            width: state.width,
+            height: state.height,
+            stride,
+            pixel_format: RawPixelFormat::Rgba,
+            timestamp_ms,
+            cursor,
+            damage,
+        },
+        &mut state.scratch_rgba,
     );
 }
 
@@ -686,8 +698,8 @@ fn base_video_format_properties(format_value: Value) -> Vec<Property> {
 const MAX_CURSOR_META_BYTES: i32 = 4 * 1024 * 1024;
 const DEFAULT_CURSOR_META_BYTES: i32 = 65_536;
 
-fn build_negotiation_pods(use_dmabuf: bool) -> Result<Vec<Vec<u8>>, PortError> {
-    let buffers_pod = build_buffers_pod(use_dmabuf)?;
+fn build_negotiation_pods(transport: BufferTransport) -> Result<Vec<Vec<u8>>, PortError> {
+    let buffers_pod = build_buffers_pod(transport)?;
 
     let damage_meta_pod = serialize_pod(&Value::Object(Object {
         type_: spa_sys::SPA_TYPE_OBJECT_ParamMeta,
@@ -740,39 +752,43 @@ fn build_negotiation_pods(use_dmabuf: bool) -> Result<Vec<Vec<u8>>, PortError> {
     Ok(vec![buffers_pod, damage_meta_pod, cursor_meta_pod])
 }
 
-fn build_buffers_pod(use_dmabuf: bool) -> Result<Vec<u8>, PortError> {
-    let (blocks_val, data_type_val) = if use_dmabuf {
-        let dma = 1i32 << spa_sys::SPA_DATA_DmaBuf;
-        (
-            Value::Choice(ChoiceValue::Int(Choice(
-                ChoiceFlags::empty(),
-                ChoiceEnum::Range {
-                    default: 1,
-                    min: 1,
-                    max: 4,
-                },
-            ))),
-            Value::Choice(ChoiceValue::Int(Choice(
-                ChoiceFlags::empty(),
-                ChoiceEnum::Flags {
-                    default: dma,
-                    flags: vec![dma],
-                },
-            ))),
-        )
-    } else {
-        let mem_fd = 1i32 << spa_sys::SPA_DATA_MemFd;
-        let mem_ptr = 1i32 << spa_sys::SPA_DATA_MemPtr;
-        (
-            Value::Int(1),
-            Value::Choice(ChoiceValue::Int(Choice(
-                ChoiceFlags::empty(),
-                ChoiceEnum::Flags {
-                    default: mem_fd,
-                    flags: vec![mem_fd, mem_ptr],
-                },
-            ))),
-        )
+fn build_buffers_pod(transport: BufferTransport) -> Result<Vec<u8>, PortError> {
+    let (blocks_val, data_type_val) = match transport {
+        BufferTransport::DmaBuf => {
+            let dma = 1i32 << spa_sys::SPA_DATA_DmaBuf;
+            (
+                Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Range {
+                        default: 1,
+                        min: 1,
+                        max: 4,
+                    },
+                ))),
+                Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Flags {
+                        default: dma,
+                        flags: vec![dma],
+                    },
+                ))),
+            )
+        }
+        BufferTransport::SharedMemory => {
+            let mem_fd = 1i32 << spa_sys::SPA_DATA_MemFd;
+            let mem_ptr = 1i32 << spa_sys::SPA_DATA_MemPtr;
+            // In `SPA_CHOICE_Flags`, `default` holds the bitmask intersected with the producer.
+            (
+                Value::Int(1),
+                Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Flags {
+                        default: mem_fd | mem_ptr,
+                        flags: vec![mem_fd, mem_ptr],
+                    },
+                ))),
+            )
+        }
     };
 
     serialize_pod(&Value::Object(Object {
@@ -812,49 +828,73 @@ fn serialize_pod(value: &Value) -> Result<Vec<u8>, PortError> {
     Ok(cursor.into_inner())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "reusable frame-slot publish takes explicit frame metadata fields"
-)]
-fn publish_raw_frame(
-    slot: &Arc<(Mutex<FrameSlot>, Condvar)>,
+struct FrameMeta {
     width: u32,
     height: u32,
-    pixel_format: RawPixelFormat,
-    raw: &[u8],
     stride: usize,
+    pixel_format: RawPixelFormat,
     timestamp_ms: u64,
     cursor: Option<ViewportPoint>,
     damage: Vec<ViewportRect>,
+}
+
+fn publish_shm_frame(slot: &Arc<(Mutex<FrameSlot>, Condvar)>, meta: FrameMeta, raw: &[u8]) {
+    let (lock, cvar) = &**slot;
+    let Ok(mut guard) = lock.lock() else {
+        return;
+    };
+    if let Some(existing) = guard.raw.as_mut() {
+        apply_frame_meta(existing, meta);
+        existing.bytes.clear();
+        existing.bytes.extend_from_slice(raw);
+    } else {
+        guard.raw = Some(frame_from_meta(meta, raw.to_vec()));
+    }
+    guard.fresh = true;
+    cvar.notify_all();
+}
+
+fn publish_swapped_frame(
+    slot: &Arc<(Mutex<FrameSlot>, Condvar)>,
+    meta: FrameMeta,
+    bytes: &mut Vec<u8>,
 ) {
     let (lock, cvar) = &**slot;
     let Ok(mut guard) = lock.lock() else {
         return;
     };
     if let Some(existing) = guard.raw.as_mut() {
-        existing.width = width;
-        existing.height = height;
-        existing.stride = stride;
-        existing.pixel_format = pixel_format;
-        existing.timestamp_ms = timestamp_ms;
-        existing.bytes.clear();
-        existing.bytes.extend_from_slice(raw);
-        existing.cursor = cursor;
-        existing.damage = damage;
+        apply_frame_meta(existing, meta);
+        std::mem::swap(&mut existing.bytes, bytes);
     } else {
-        guard.raw = Some(RawFrame {
-            width,
-            height,
-            stride,
-            pixel_format,
-            timestamp_ms,
-            bytes: raw.to_vec(),
-            cursor,
-            damage,
-        });
+        let owned = std::mem::take(bytes);
+        guard.raw = Some(frame_from_meta(meta, owned));
     }
     guard.fresh = true;
     cvar.notify_all();
+}
+
+fn apply_frame_meta(target: &mut RawFrame, meta: FrameMeta) {
+    target.width = meta.width;
+    target.height = meta.height;
+    target.stride = meta.stride;
+    target.pixel_format = meta.pixel_format;
+    target.timestamp_ms = meta.timestamp_ms;
+    target.cursor = meta.cursor;
+    target.damage = meta.damage;
+}
+
+fn frame_from_meta(meta: FrameMeta, bytes: Vec<u8>) -> RawFrame {
+    RawFrame {
+        width: meta.width,
+        height: meta.height,
+        stride: meta.stride,
+        pixel_format: meta.pixel_format,
+        timestamp_ms: meta.timestamp_ms,
+        bytes,
+        cursor: meta.cursor,
+        damage: meta.damage,
+    }
 }
 
 fn publish_error(slot: &Arc<(Mutex<FrameSlot>, Condvar)>, message: String) {
@@ -887,8 +927,8 @@ mod tests {
         let parsed_shm = Pod::from_bytes(&shm_pod).expect("valid shm pod");
         assert_eq!(inspect_modifier_prop(parsed_shm), ModifierState::Absent);
 
-        for use_dmabuf in [false, true] {
-            let neg_pods = build_negotiation_pods(use_dmabuf).expect("negotiation pods");
+        for transport in [BufferTransport::SharedMemory, BufferTransport::DmaBuf] {
+            let neg_pods = build_negotiation_pods(transport).expect("negotiation pods");
             assert_eq!(neg_pods.len(), 3);
             for bytes in &neg_pods {
                 assert!(Pod::from_bytes(bytes).is_some());

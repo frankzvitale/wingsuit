@@ -3,9 +3,10 @@
 Wingsuit targets Niri first and Hyprland second,
 while designing port traits to support KDE Plasma and GNOME later.
 For Phase 1 we use `xdg-desktop-portal` `ScreenCast` + PipeWire
-(`SPA_DATA_MemFd`), native Wayland virtual input (`zwlr_virtual_pointer_v1` and
-`zwp_virtual_keyboard_v1`), and a `wlr-layer-shell` click-through overlay
-rendered with `tiny-skia` on `wl_shm`.
+(dual-negotiating `SPA_DATA_DmaBuf` via `libglvnd` EGL/GLES2 with automatic
+`SPA_DATA_MemFd` fallback), native Wayland virtual input
+(`zwlr_virtual_pointer_v1` and `zwp_virtual_keyboard_v1`), and a
+`wlr-layer-shell` click-through overlay rendered with `tiny-skia` on `wl_shm`.
 
 ## Considered options
 
@@ -25,11 +26,15 @@ rendered with `tiny-skia` on `wl_shm`.
   for simple 2D annotations and boxes
   that `tiny-skia` renders on CPU in under 2 ms
   and tests cleanly on headless compositors.
-- **`SPA_DATA_DmaBuf` as mandatory capture buffer**:
-  adds DRM modifier and multi-GPU negotiation complexity
-  before CPU frame diffing/encoding is proven a bottleneck.
-  We start with `SPA_DATA_MemFd` + `SPA_META_VideoDamage`
-  - `SPA_META_Cursor`.
+- **`SPA_DATA_MemFd`-only capture**:
+  Niri `v26.04` advertises only `SPA_DATA_DmaBuf` with mandatory GPU modifiers
+  (NVIDIA tiled VRAM, AMD/Intel modifiers).
+  Dual-negotiating `SPA_DATA_DmaBuf`
+  (detiled via an isolated headless `libglvnd` EGL/GLES2 importer)
+  alongside `SPA_DATA_MemFd` fallback works across Niri `v26.04`, Niri `main`,
+  Hyprland, Plasma, GNOME,
+  and headless VMs while keeping `packages.<system>.default` 100% free
+  and `wingsuit-core` `#![forbid(unsafe_code)]`.
 
 ## Consequences
 
