@@ -6,10 +6,11 @@
     reason = "interactive CLI prints daemon replies and confirmation prompts to the user terminal"
 )]
 
+use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
+use std::thread;
 
 use clap::{Parser, Subcommand};
-use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::sync::oneshot;
 use wingsuit_core::{
     ArmingMode, DesktopAction, InferenceBackend, InputActuator, PortError, SafetyGate, Session,
@@ -312,17 +313,20 @@ where
         let _ = shutdown_tx.send(());
     });
 
-    tokio::spawn(async move {
-        forward_stdin_lines(socket_for_stdin).await;
-    });
+    // Read stdin on a detached OS thread so `tokio::runtime::Runtime::drop` exits immediately on
+    // Ctrl+C instead of blocking forever waiting for EOF on Tokio's blocking pool.
+    let runtime = tokio::runtime::Handle::current();
+    let _ = thread::Builder::new()
+        .name("wingsuit-stdin".into())
+        .spawn(move || forward_stdin_lines(&socket_for_stdin, &runtime));
 
     daemon.serve_until(shutdown_rx).await?;
     Ok("wingsuit daemon stopped".into())
 }
 
-async fn forward_stdin_lines(socket: PathBuf) {
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+fn forward_stdin_lines(socket: &Path, runtime: &tokio::runtime::Handle) {
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines().map_while(Result::ok) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -339,7 +343,7 @@ async fn forward_stdin_lines(socket: PathBuf) {
                 instruction: other.to_owned(),
             },
         };
-        emit_control_result(send_control_request(&socket, &req).await);
+        emit_control_result(runtime.block_on(send_control_request(socket, &req)));
     }
 }
 
