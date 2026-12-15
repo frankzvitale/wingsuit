@@ -17,8 +17,10 @@ ashpd = { version = "0.14.3", features = ["screencast"] }
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
 font8x8 = "0.3.1"
+glow = "0.18.0"
 jpeg-encoder = "0.7.1"
-pipewire = "0.10.1"
+khronos-egl = { version = "6.0.0", features = ["static"] }
+pipewire = { version = "0.10.1", features = ["v0_3_33"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["charset", "http2", "json", "rustls-no-provider"] }
 rustix = { version = "1.1.6", features = ["fs"] }
 rustls = { version = "0.23.36", default-features = false, features = ["ring", "std", "tls12"] }
@@ -36,7 +38,7 @@ wingsuit-core = { path = "crates/wingsuit-core", version = "0.1.0" }
 xkbcommon = { version = "0.9.0", features = ["wayland"] }
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 

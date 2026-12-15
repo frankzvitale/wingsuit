@@ -1,6 +1,7 @@
 //! Wayland / Niri desktop adapters (capture, overlay, and virtual input).
 
 pub mod capture;
+pub mod dmabuf_egl;
 pub mod frame_encode;
 pub mod input;
 pub mod keymap;

@@ -63,6 +63,7 @@
             buildInputs = [
               pkgs.pipewire
               pkgs.libxkbcommon
+              pkgs.libglvnd
             ];
           };
         };

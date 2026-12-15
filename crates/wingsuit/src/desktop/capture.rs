@@ -1,4 +1,5 @@
-//! Wayland `xdg-desktop-portal` `ScreenCast` + PipeWire capture adapter (`SPA_DATA_MemFd`).
+//! Wayland `xdg-desktop-portal` `ScreenCast` + PipeWire capture adapter
+//! (`SPA_DATA_DmaBuf` via EGL/GLES2 with automatic `SPA_DATA_MemFd` fallback).
 //!
 //! Keeps at most one reusable raw compositor frame strictly in RAM and encodes JPEG lazily
 //! only when [`ScreenCapture::next_frame`] is requested, avoiding per-vblank CPU overhead.
@@ -20,18 +21,23 @@ use pipewire as pw;
 use pw::context::ContextBox;
 use pw::main_loop::MainLoopRc;
 use pw::properties::properties;
+use pw::spa::buffer::DataType;
 use pw::spa::buffer::meta::{MetaCursor, MetaVideoDamage};
 use pw::spa::param::format::{MediaSubtype, MediaType};
 use pw::spa::param::format_utils::parse_format;
 use pw::spa::param::video::{VideoFormat, VideoInfoRaw};
 use pw::spa::pod::serialize::PodSerializer;
-use pw::spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value};
+use pw::spa::pod::{ChoiceValue, Object, Pod, PodPropFlags, Property, PropertyFlags, Value};
 use pw::spa::sys as spa_sys;
 use pw::spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Id, Rectangle};
 use pw::stream::{Stream, StreamBox, StreamFlags, StreamState};
 use tracing::{debug, instrument, warn};
 use wingsuit_core::{Frame, PortError, ScreenCapture, ViewportPoint, ViewportRect};
 
+use crate::desktop::dmabuf_egl::{
+    DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_XRGB8888, DmaBufPlane,
+    EglDmaBufImporter, drm_fourcc_for_pixel_format,
+};
 use crate::desktop::frame_encode::{
     DEFAULT_JPEG_QUALITY, RawPixelFormat, encode_frame_jpeg, normalize_damage_rect, normalize_point,
 };
@@ -61,15 +67,21 @@ struct StreamFormatState {
     width: u32,
     height: u32,
     pixel_format: RawPixelFormat,
+    dmabuf_modifier: Option<u64>,
+    egl: Option<EglDmaBufImporter>,
+    scratch_rgba: Vec<u8>,
     started_at: Instant,
 }
 
-impl Default for StreamFormatState {
-    fn default() -> Self {
+impl StreamFormatState {
+    fn new(egl: Option<EglDmaBufImporter>) -> Self {
         Self {
             width: 0,
             height: 0,
             pixel_format: RawPixelFormat::Bgrx,
+            dmabuf_modifier: None,
+            egl,
+            scratch_rgba: Vec::new(),
             started_at: Instant::now(),
         }
     }
@@ -261,10 +273,29 @@ fn run_pipewire_loop(
     )
     .map_err(|err| PortError::new("capture", format!("PipeWire StreamBox: {err}")))?;
 
+    let egl = match EglDmaBufImporter::try_new() {
+        Ok(importer) => Some(importer),
+        Err(err) => {
+            debug!(error = %err, "EGL DMA-BUF unavailable; negotiating MemFd-only PipeWire stream");
+            None
+        }
+    };
+    let format_pod_bytes = build_initial_format_pods(egl.as_ref())?;
+    let mut format_pods: Vec<&Pod> = format_pod_bytes
+        .iter()
+        .filter_map(|bytes| Pod::from_bytes(bytes))
+        .collect();
+    if format_pods.is_empty() {
+        return Err(PortError::new(
+            "capture",
+            "failed to decode format SPA pods",
+        ));
+    }
+
     let state_slot = Arc::clone(slot);
     let process_slot = Arc::clone(slot);
     let _listener = stream
-        .add_local_listener_with_user_data(StreamFormatState::default())
+        .add_local_listener_with_user_data(StreamFormatState::new(egl))
         .state_changed(move |_stream, _fmt_state, old, new| {
             debug!(?old, ?new, "PipeWire capture stream state changed");
             if let StreamState::Error(msg) = new {
@@ -279,17 +310,12 @@ fn run_pipewire_loop(
         .register()
         .map_err(|err| PortError::new("capture", format!("stream listener register: {err}")))?;
 
-    let format_bytes = build_video_format_pod()?;
-    let Some(format_pod) = Pod::from_bytes(&format_bytes) else {
-        return Err(PortError::new("capture", "failed to decode format SPA pod"));
-    };
-
     stream
         .connect(
             Direction::Input,
             Some(node_id),
             StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
-            &mut [format_pod],
+            &mut format_pods,
         )
         .map_err(|err| PortError::new("capture", format!("PipeWire stream connect: {err}")))?;
 
@@ -315,6 +341,12 @@ fn on_param_changed(stream: &Stream, state: &mut StreamFormatState, id: u32, par
     let Ok((MediaType::Video, MediaSubtype::Raw)) = parse_format(param) else {
         return;
     };
+    let modifier_state = inspect_modifier_prop(param);
+    if modifier_state == ModifierState::AwaitingFixation {
+        debug!("PipeWire modifier awaiting producer fixation");
+        return;
+    }
+
     let mut info = VideoInfoRaw::new();
     if info.parse(param).is_err() {
         return;
@@ -323,14 +355,18 @@ fn on_param_changed(stream: &Stream, state: &mut StreamFormatState, id: u32, par
     state.width = info.size().width;
     state.height = info.size().height;
     state.pixel_format = map_video_format(info.format());
+    state.dmabuf_modifier = (modifier_state == ModifierState::Fixated).then(|| info.modifier());
+    let use_dmabuf = state.dmabuf_modifier.is_some();
     debug!(
         width = state.width,
         height = state.height,
         format = ?state.pixel_format,
+        dmabuf = use_dmabuf,
+        modifier = ?state.dmabuf_modifier,
         "PipeWire capture format negotiated"
     );
 
-    if let Ok(params) = build_negotiation_pods() {
+    if let Ok(params) = build_negotiation_pods(use_dmabuf) {
         let mut pods: Vec<&Pod> = params
             .iter()
             .filter_map(|bytes| Pod::from_bytes(bytes))
@@ -338,6 +374,27 @@ fn on_param_changed(stream: &Stream, state: &mut StreamFormatState, id: u32, par
         if let Err(err) = stream.update_params(&mut pods) {
             warn!(error = %err, "PipeWire update_params failed");
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModifierState {
+    Absent,
+    AwaitingFixation,
+    Fixated,
+}
+
+fn inspect_modifier_prop(param: &Pod) -> ModifierState {
+    let Ok(obj) = param.as_object() else {
+        return ModifierState::Absent;
+    };
+    let Some(prop) = obj.find_prop(Id(spa_sys::SPA_FORMAT_VIDEO_modifier)) else {
+        return ModifierState::Absent;
+    };
+    if prop.flags().contains(PodPropFlags::DONT_FIXATE) {
+        ModifierState::AwaitingFixation
+    } else {
+        ModifierState::Fixated
     }
 }
 
@@ -355,12 +412,91 @@ fn on_process_frame(
 
     let cursor = extract_cursor(&buffer, state.width, state.height);
     let damage = extract_damage(&buffer, state.width, state.height);
+    let timestamp_ms = u64::try_from(state.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let first_type = buffer.datas_mut().first().map(pw::spa::buffer::Data::type_);
+    if first_type == Some(DataType::DmaBuf) {
+        handle_dmabuf_frame(&mut buffer, state, slot, timestamp_ms, cursor, damage);
+        return;
+    }
+
     let Some((raw, stride)) = extract_raw_slice(&mut buffer, state.width) else {
         return;
     };
+    publish_raw_frame(
+        slot,
+        state.width,
+        state.height,
+        state.pixel_format,
+        raw,
+        stride,
+        timestamp_ms,
+        cursor,
+        damage,
+    );
+}
 
-    let timestamp_ms = u64::try_from(state.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-    publish_raw_frame(slot, state, raw, stride, timestamp_ms, cursor, damage);
+fn handle_dmabuf_frame(
+    buffer: &mut pw::buffer::Buffer<'_>,
+    state: &mut StreamFormatState,
+    slot: &Arc<(Mutex<FrameSlot>, Condvar)>,
+    timestamp_ms: u64,
+    cursor: Option<ViewportPoint>,
+    damage: Vec<ViewportRect>,
+) {
+    let planes = collect_dmabuf_planes(buffer, state.width);
+    if planes.is_empty() {
+        return;
+    }
+    let Some(egl) = state.egl.as_mut() else {
+        return;
+    };
+    let fourcc = drm_fourcc_for_pixel_format(state.pixel_format);
+    let modifier = state.dmabuf_modifier.unwrap_or(DRM_FORMAT_MOD_INVALID);
+    if let Err(err) = egl.import_and_read_rgba(
+        state.width,
+        state.height,
+        fourcc,
+        modifier,
+        &planes,
+        &mut state.scratch_rgba,
+    ) {
+        warn!(error = %err, "EGL DMA-BUF frame import failed");
+        return;
+    }
+    let stride = usize::try_from(state.width).unwrap_or(0).saturating_mul(4);
+    publish_raw_frame(
+        slot,
+        state.width,
+        state.height,
+        RawPixelFormat::Rgba,
+        &state.scratch_rgba,
+        stride,
+        timestamp_ms,
+        cursor,
+        damage,
+    );
+}
+
+fn collect_dmabuf_planes(buffer: &mut pw::buffer::Buffer<'_>, width: u32) -> Vec<DmaBufPlane> {
+    let default_stride = width.saturating_mul(4);
+    buffer
+        .datas_mut()
+        .iter()
+        .filter(|d| d.type_() == DataType::DmaBuf && d.fd() >= 0)
+        .map(|d| {
+            let chunk = d.chunk();
+            let stride = u32::try_from(chunk.stride())
+                .ok()
+                .filter(|&s| s > 0)
+                .unwrap_or(default_stride);
+            DmaBufPlane {
+                fd: d.fd(),
+                offset: chunk.offset(),
+                stride,
+            }
+        })
+        .collect()
 }
 
 fn extract_raw_slice<'a>(
@@ -416,85 +552,133 @@ fn map_video_format(fmt: VideoFormat) -> RawPixelFormat {
     }
 }
 
-fn build_video_format_pod() -> Result<Vec<u8>, PortError> {
-    let obj = Object {
+fn build_initial_format_pods(egl: Option<&EglDmaBufImporter>) -> Result<Vec<Vec<u8>>, PortError> {
+    let mut pods = Vec::new();
+    if let Some(importer) = egl {
+        for (spa_fmt, fourcc) in [
+            (spa_sys::SPA_VIDEO_FORMAT_BGRx, DRM_FORMAT_XRGB8888),
+            (spa_sys::SPA_VIDEO_FORMAT_BGRA, DRM_FORMAT_ARGB8888),
+        ] {
+            let modifiers = importer.query_modifiers(fourcc);
+            pods.push(build_dmabuf_format_pod(spa_fmt, &modifiers)?);
+        }
+    }
+    pods.push(build_shm_format_pod()?);
+    Ok(pods)
+}
+
+fn build_dmabuf_format_pod(spa_format: u32, modifiers: &[u64]) -> Result<Vec<u8>, PortError> {
+    let mod_values: Vec<i64> = if modifiers.is_empty() {
+        vec![i64::from_ne_bytes(DRM_FORMAT_MOD_INVALID.to_ne_bytes())]
+    } else {
+        modifiers
+            .iter()
+            .map(|&m| i64::from_ne_bytes(m.to_ne_bytes()))
+            .collect()
+    };
+    let default_mod = mod_values.first().copied().unwrap_or(0);
+    let mut properties = base_video_format_properties(Value::Id(Id(spa_format)));
+    properties.push(Property {
+        key: spa_sys::SPA_FORMAT_VIDEO_modifier,
+        flags: PropertyFlags::MANDATORY | PropertyFlags::DONT_FIXATE,
+        value: Value::Choice(ChoiceValue::Long(Choice(
+            ChoiceFlags::empty(),
+            ChoiceEnum::Enum {
+                default: default_mod,
+                alternatives: mod_values,
+            },
+        ))),
+    });
+    serialize_pod(&Value::Object(Object {
         type_: spa_sys::SPA_TYPE_OBJECT_Format,
         id: spa_sys::SPA_PARAM_EnumFormat,
-        properties: vec![
-            Property {
-                key: spa_sys::SPA_FORMAT_mediaType,
-                flags: PropertyFlags::empty(),
-                value: Value::Id(Id(spa_sys::SPA_MEDIA_TYPE_video)),
-            },
-            Property {
-                key: spa_sys::SPA_FORMAT_mediaSubtype,
-                flags: PropertyFlags::empty(),
-                value: Value::Id(Id(spa_sys::SPA_MEDIA_SUBTYPE_raw)),
-            },
-            Property {
-                key: spa_sys::SPA_FORMAT_VIDEO_format,
-                flags: PropertyFlags::empty(),
-                value: Value::Choice(ChoiceValue::Id(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Enum {
-                        default: Id(spa_sys::SPA_VIDEO_FORMAT_BGRx),
-                        alternatives: vec![
-                            Id(spa_sys::SPA_VIDEO_FORMAT_BGRx),
-                            Id(spa_sys::SPA_VIDEO_FORMAT_BGRA),
-                            Id(spa_sys::SPA_VIDEO_FORMAT_RGBx),
-                            Id(spa_sys::SPA_VIDEO_FORMAT_RGBA),
-                        ],
+        properties,
+    }))
+}
+
+fn build_shm_format_pod() -> Result<Vec<u8>, PortError> {
+    let format_value = Value::Choice(ChoiceValue::Id(Choice(
+        ChoiceFlags::empty(),
+        ChoiceEnum::Enum {
+            default: Id(spa_sys::SPA_VIDEO_FORMAT_BGRx),
+            alternatives: vec![
+                Id(spa_sys::SPA_VIDEO_FORMAT_BGRx),
+                Id(spa_sys::SPA_VIDEO_FORMAT_BGRA),
+                Id(spa_sys::SPA_VIDEO_FORMAT_RGBx),
+                Id(spa_sys::SPA_VIDEO_FORMAT_RGBA),
+            ],
+        },
+    )));
+    serialize_pod(&Value::Object(Object {
+        type_: spa_sys::SPA_TYPE_OBJECT_Format,
+        id: spa_sys::SPA_PARAM_EnumFormat,
+        properties: base_video_format_properties(format_value),
+    }))
+}
+
+fn base_video_format_properties(format_value: Value) -> Vec<Property> {
+    vec![
+        Property {
+            key: spa_sys::SPA_FORMAT_mediaType,
+            flags: PropertyFlags::empty(),
+            value: Value::Id(Id(spa_sys::SPA_MEDIA_TYPE_video)),
+        },
+        Property {
+            key: spa_sys::SPA_FORMAT_mediaSubtype,
+            flags: PropertyFlags::empty(),
+            value: Value::Id(Id(spa_sys::SPA_MEDIA_SUBTYPE_raw)),
+        },
+        Property {
+            key: spa_sys::SPA_FORMAT_VIDEO_format,
+            flags: PropertyFlags::empty(),
+            value: format_value,
+        },
+        Property {
+            key: spa_sys::SPA_FORMAT_VIDEO_size,
+            flags: PropertyFlags::empty(),
+            value: Value::Choice(ChoiceValue::Rectangle(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Range {
+                    default: Rectangle {
+                        width: 1920,
+                        height: 1080,
                     },
-                ))),
-            },
-            Property {
-                key: spa_sys::SPA_FORMAT_VIDEO_size,
-                flags: PropertyFlags::empty(),
-                value: Value::Choice(ChoiceValue::Rectangle(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Range {
-                        default: Rectangle {
-                            width: 1920,
-                            height: 1080,
-                        },
-                        min: Rectangle {
-                            width: 1,
-                            height: 1,
-                        },
-                        max: Rectangle {
-                            width: 8192,
-                            height: 8192,
-                        },
+                    min: Rectangle {
+                        width: 1,
+                        height: 1,
                     },
-                ))),
-            },
-            Property {
-                key: spa_sys::SPA_FORMAT_VIDEO_framerate,
-                flags: PropertyFlags::empty(),
-                value: Value::Choice(ChoiceValue::Fraction(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Range {
-                        default: Fraction { num: 0, denom: 1 },
-                        min: Fraction { num: 0, denom: 1 },
-                        max: Fraction { num: 240, denom: 1 },
+                    max: Rectangle {
+                        width: 8192,
+                        height: 8192,
                     },
-                ))),
-            },
-            Property {
-                key: spa_sys::SPA_FORMAT_VIDEO_maxFramerate,
-                flags: PropertyFlags::empty(),
-                value: Value::Choice(ChoiceValue::Fraction(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Range {
-                        default: Fraction { num: 30, denom: 1 },
-                        min: Fraction { num: 1, denom: 1 },
-                        max: Fraction { num: 240, denom: 1 },
-                    },
-                ))),
-            },
-        ],
-    };
-    serialize_pod(&Value::Object(obj))
+                },
+            ))),
+        },
+        Property {
+            key: spa_sys::SPA_FORMAT_VIDEO_framerate,
+            flags: PropertyFlags::empty(),
+            value: Value::Choice(ChoiceValue::Fraction(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Range {
+                    default: Fraction { num: 0, denom: 1 },
+                    min: Fraction { num: 0, denom: 1 },
+                    max: Fraction { num: 240, denom: 1 },
+                },
+            ))),
+        },
+        Property {
+            key: spa_sys::SPA_FORMAT_VIDEO_maxFramerate,
+            flags: PropertyFlags::empty(),
+            value: Value::Choice(ChoiceValue::Fraction(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Range {
+                    default: Fraction { num: 30, denom: 1 },
+                    min: Fraction { num: 1, denom: 1 },
+                    max: Fraction { num: 240, denom: 1 },
+                },
+            ))),
+        },
+    ]
 }
 
 // Niri allocates 384x384 BGRA cursor metadata (~590 KiB); allow up to 4 MiB so
@@ -502,43 +686,8 @@ fn build_video_format_pod() -> Result<Vec<u8>, PortError> {
 const MAX_CURSOR_META_BYTES: i32 = 4 * 1024 * 1024;
 const DEFAULT_CURSOR_META_BYTES: i32 = 65_536;
 
-fn build_negotiation_pods() -> Result<Vec<Vec<u8>>, PortError> {
-    let mem_fd = 1i32 << spa_sys::SPA_DATA_MemFd;
-    let mem_ptr = 1i32 << spa_sys::SPA_DATA_MemPtr;
-    let buffers_pod = serialize_pod(&Value::Object(Object {
-        type_: spa_sys::SPA_TYPE_OBJECT_ParamBuffers,
-        id: spa_sys::SPA_PARAM_Buffers,
-        properties: vec![
-            Property {
-                key: spa_sys::SPA_PARAM_BUFFERS_buffers,
-                flags: PropertyFlags::empty(),
-                value: Value::Choice(ChoiceValue::Int(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Range {
-                        default: 4,
-                        min: 2,
-                        max: 16,
-                    },
-                ))),
-            },
-            Property {
-                key: spa_sys::SPA_PARAM_BUFFERS_blocks,
-                flags: PropertyFlags::empty(),
-                value: Value::Int(1),
-            },
-            Property {
-                key: spa_sys::SPA_PARAM_BUFFERS_dataType,
-                flags: PropertyFlags::empty(),
-                value: Value::Choice(ChoiceValue::Int(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Flags {
-                        default: mem_fd,
-                        flags: vec![mem_fd, mem_ptr],
-                    },
-                ))),
-            },
-        ],
-    }))?;
+fn build_negotiation_pods(use_dmabuf: bool) -> Result<Vec<Vec<u8>>, PortError> {
+    let buffers_pod = build_buffers_pod(use_dmabuf)?;
 
     let damage_meta_pod = serialize_pod(&Value::Object(Object {
         type_: spa_sys::SPA_TYPE_OBJECT_ParamMeta,
@@ -591,6 +740,71 @@ fn build_negotiation_pods() -> Result<Vec<Vec<u8>>, PortError> {
     Ok(vec![buffers_pod, damage_meta_pod, cursor_meta_pod])
 }
 
+fn build_buffers_pod(use_dmabuf: bool) -> Result<Vec<u8>, PortError> {
+    let (blocks_val, data_type_val) = if use_dmabuf {
+        let dma = 1i32 << spa_sys::SPA_DATA_DmaBuf;
+        (
+            Value::Choice(ChoiceValue::Int(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Range {
+                    default: 1,
+                    min: 1,
+                    max: 4,
+                },
+            ))),
+            Value::Choice(ChoiceValue::Int(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Flags {
+                    default: dma,
+                    flags: vec![dma],
+                },
+            ))),
+        )
+    } else {
+        let mem_fd = 1i32 << spa_sys::SPA_DATA_MemFd;
+        let mem_ptr = 1i32 << spa_sys::SPA_DATA_MemPtr;
+        (
+            Value::Int(1),
+            Value::Choice(ChoiceValue::Int(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Flags {
+                    default: mem_fd,
+                    flags: vec![mem_fd, mem_ptr],
+                },
+            ))),
+        )
+    };
+
+    serialize_pod(&Value::Object(Object {
+        type_: spa_sys::SPA_TYPE_OBJECT_ParamBuffers,
+        id: spa_sys::SPA_PARAM_Buffers,
+        properties: vec![
+            Property {
+                key: spa_sys::SPA_PARAM_BUFFERS_buffers,
+                flags: PropertyFlags::empty(),
+                value: Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Range {
+                        default: 4,
+                        min: 2,
+                        max: 16,
+                    },
+                ))),
+            },
+            Property {
+                key: spa_sys::SPA_PARAM_BUFFERS_blocks,
+                flags: PropertyFlags::empty(),
+                value: blocks_val,
+            },
+            Property {
+                key: spa_sys::SPA_PARAM_BUFFERS_dataType,
+                flags: PropertyFlags::empty(),
+                value: data_type_val,
+            },
+        ],
+    }))
+}
+
 fn serialize_pod(value: &Value) -> Result<Vec<u8>, PortError> {
     let mut cursor = Cursor::new(Vec::new());
     PodSerializer::serialize(&mut cursor, value)
@@ -598,9 +812,15 @@ fn serialize_pod(value: &Value) -> Result<Vec<u8>, PortError> {
     Ok(cursor.into_inner())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reusable frame-slot publish takes explicit frame metadata fields"
+)]
 fn publish_raw_frame(
     slot: &Arc<(Mutex<FrameSlot>, Condvar)>,
-    state: &StreamFormatState,
+    width: u32,
+    height: u32,
+    pixel_format: RawPixelFormat,
     raw: &[u8],
     stride: usize,
     timestamp_ms: u64,
@@ -612,10 +832,10 @@ fn publish_raw_frame(
         return;
     };
     if let Some(existing) = guard.raw.as_mut() {
-        existing.width = state.width;
-        existing.height = state.height;
+        existing.width = width;
+        existing.height = height;
         existing.stride = stride;
-        existing.pixel_format = state.pixel_format;
+        existing.pixel_format = pixel_format;
         existing.timestamp_ms = timestamp_ms;
         existing.bytes.clear();
         existing.bytes.extend_from_slice(raw);
@@ -623,10 +843,10 @@ fn publish_raw_frame(
         existing.damage = damage;
     } else {
         guard.raw = Some(RawFrame {
-            width: state.width,
-            height: state.height,
+            width,
+            height,
             stride,
-            pixel_format: state.pixel_format,
+            pixel_format,
             timestamp_ms,
             bytes: raw.to_vec(),
             cursor,
@@ -651,14 +871,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn video_format_and_negotiation_pods_serialize_cleanly() {
-        let format_bytes = build_video_format_pod().expect("format pod");
-        assert!(Pod::from_bytes(&format_bytes).is_some());
+    fn dmabuf_and_shm_format_and_negotiation_pods_serialize_cleanly() {
+        let dmabuf_pod = build_dmabuf_format_pod(
+            spa_sys::SPA_VIDEO_FORMAT_BGRx,
+            &[0x0300_0000_0060_6010, DRM_FORMAT_MOD_INVALID],
+        )
+        .expect("dmabuf format pod");
+        let parsed_dmabuf = Pod::from_bytes(&dmabuf_pod).expect("valid dmabuf pod");
+        assert_eq!(
+            inspect_modifier_prop(parsed_dmabuf),
+            ModifierState::AwaitingFixation
+        );
 
-        let neg_pods = build_negotiation_pods().expect("negotiation pods");
-        assert_eq!(neg_pods.len(), 3);
-        for bytes in &neg_pods {
-            assert!(Pod::from_bytes(bytes).is_some());
+        let shm_pod = build_shm_format_pod().expect("shm format pod");
+        let parsed_shm = Pod::from_bytes(&shm_pod).expect("valid shm pod");
+        assert_eq!(inspect_modifier_prop(parsed_shm), ModifierState::Absent);
+
+        for use_dmabuf in [false, true] {
+            let neg_pods = build_negotiation_pods(use_dmabuf).expect("negotiation pods");
+            assert_eq!(neg_pods.len(), 3);
+            for bytes in &neg_pods {
+                assert!(Pod::from_bytes(bytes).is_some());
+            }
         }
         // Niri uses 384x384 BGRA cursor metadata (~590 KiB).
         const {
