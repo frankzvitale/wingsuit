@@ -94,7 +94,7 @@ To verify live on your Niri desktop:
 
    ```bash
    secretspec run --profile live -- nix run .#default -- run \
-     --instruction "Highlight the active window title bar and click it"
+     --instruction "Highlight the center of the active terminal window"
    ```
 
    - Confirm the click-through overlay renders live Gemini annotations
