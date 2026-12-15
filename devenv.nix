@@ -267,7 +267,17 @@ in
       after = [ "devenv:git-hooks:run" ];
       before = [ "devenv:enterTest" ];
     };
-    "devenv:git-hooks:run".after = [ "devenv:treefmt:run" ];
+    "devenv:git-hooks:run" = {
+      after = [ "devenv:treefmt:run" ];
+      # `nix:checks` runs `wingsuit-clippy` and `wingsuit-deny` hermetically via crane;
+      # skip those duplicate hooks only during `devenv test` without altering local git hooks.
+      env = lib.optionalAttrs config.devenv.isTesting {
+        PREK_SKIP = lib.concatStringsSep "," [
+          "rust-lint"
+          "rust-deny"
+        ];
+      };
+    };
     "check:flake-lock" = lockPolicyCheck "flake.lock" { };
     "check:devenv-lock" = lockPolicyCheck "devenv.lock" {
       NIX_FLAKE_CHECKER_CHECK_OWNER = "false";

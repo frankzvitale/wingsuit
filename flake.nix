@@ -46,6 +46,7 @@
               ./Cargo.toml
               ./Cargo.lock
               ./clippy.toml
+              ./deny.toml
               ./crates
             ];
           };
@@ -153,6 +154,15 @@
             }
           );
           wingsuit-doctest = cpu.craneLib.cargoDocTest workspaceArgs;
+          wingsuit-deny = cpu.craneLib.cargoDeny {
+            inherit (workspaceArgs)
+              src
+              version
+              pname
+              strictDeps
+              ;
+            cargoDenyExtraArgs = "--locked";
+          };
         }
       );
 
