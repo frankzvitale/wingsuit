@@ -50,6 +50,7 @@
               ./crates
             ];
           };
+          clangResourceInclude = "${pkgs.llvmPackages.clang-unwrapped.lib}/lib/clang/${lib.versions.major pkgs.llvmPackages.clang-unwrapped.version}/include";
         in
         {
           inherit craneLib;
@@ -57,9 +58,13 @@
             inherit src;
             version = workspaceVersion;
             strictDeps = true;
+            # Explicit deterministic bindgen environment instead of `bindgenHook` (which appends
+            # per-derivation `$NIX_CFLAGS_COMPILE`), preventing `bindgen`, `libspa-sys`, and
+            # `pipewire-sys` from recompiling in every downstream Crane check.
+            LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+            BINDGEN_EXTRA_CLANG_ARGS = "-isystem ${clangResourceInclude} -isystem ${pkgs.glibc.dev}/include";
             nativeBuildInputs = [
               pkgs.pkg-config
-              pkgs.rustPlatform.bindgenHook
             ];
             buildInputs = [
               pkgs.pipewire
@@ -80,13 +85,14 @@
           featureFlags = lib.optionalString cudaSupport " --features cuda";
           args = craneCtx.commonArgs // {
             inherit pname;
-            cargoExtraArgs = "-p wingsuit${featureFlags}";
+            cargoExtraArgs = lib.optionalString cudaSupport "--features cuda";
           };
           cargoArtifacts = craneCtx.craneLib.buildDepsOnly args;
           package = craneCtx.craneLib.buildPackage (
             args
             // {
               inherit cargoArtifacts;
+              cargoExtraArgs = "-p wingsuit${featureFlags}";
               doCheck = false;
               meta = {
                 description = "Low-latency desktop control and overlay daemon for Wayland Linux";
