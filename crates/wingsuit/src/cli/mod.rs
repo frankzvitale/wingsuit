@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use clap::{Parser, Subcommand};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use wingsuit_core::{
     ArmingMode, DesktopAction, InferenceBackend, InputActuator, PortError, SafetyGate, Session,
     TurnRequest, TurnResponse,
@@ -238,6 +238,7 @@ fn format_reply(reply: &ControlReply) -> String {
 fn build_live_inference(
     planner: PlannerChoice,
     runtime: tokio::runtime::Handle,
+    cancel_rx: watch::Receiver<bool>,
 ) -> Result<LiveInference, PortError> {
     match planner {
         PlannerChoice::Demo => Ok(LiveInference::Demo(DemoInference::new())),
@@ -250,7 +251,8 @@ fn build_live_inference(
                 },
                 api_key,
                 runtime,
-            )?;
+            )?
+            .with_cancel(cancel_rx);
             Ok(LiveInference::Gemini(client))
         }
     }
@@ -258,7 +260,8 @@ fn build_live_inference(
 
 async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
     let runtime = tokio::runtime::Handle::current();
-    let inference = build_live_inference(options.planner, runtime.clone())?;
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let inference = build_live_inference(options.planner, runtime.clone(), cancel_rx)?;
     let capture = WaylandScreenCapture::connect().await?;
     let overlay = if options.enable_overlay {
         WaylandOverlay::connect_or_noop()
@@ -271,13 +274,14 @@ async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
     };
 
     let session = Session::new(options.arming, SafetyGate::conservative());
-    let mut daemon = DaemonServer::bind(
+    let mut daemon = DaemonServer::bind_with_cancel(
         options.socket,
         session,
         capture,
         inference,
         actuator,
         overlay,
+        cancel_tx,
     )?;
     drive_daemon_interactive(&mut daemon, options.initial_instruction).await
 }
