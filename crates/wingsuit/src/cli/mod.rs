@@ -473,8 +473,12 @@ fn emit_control_result(result: Result<ControlReply, PortError>) {
 mod tests {
     use clap::Parser as _;
 
-    use super::{Cli, CliThinkingLevel, Command, PlannerChoice, resolve_planner};
+    use super::{
+        Cli, CliTakeoverProfile, CliThinkingLevel, Command, PlannerChoice, resolve_arming_mode,
+        resolve_planner,
+    };
     use crate::inference::{GeminiToolMode, ThinkingLevel};
+    use wingsuit_core::{ArmingMode, TakeoverProfile};
 
     #[test]
     fn parses_model_thinking_level_and_computer_use_flags() {
@@ -536,5 +540,39 @@ mod tests {
         ) else {
             panic!("expected Demo planner");
         };
+    }
+
+    #[test]
+    fn parses_guide_takeover_profile_and_max_turns_flags() {
+        let cli = Cli::try_parse_from([
+            "wingsuit",
+            "run",
+            "--guide",
+            "--takeover-profile",
+            "assistive",
+            "--max-turns",
+            "3",
+        ])
+        .expect("valid guide flags");
+        let Some(Command::Run {
+            guide,
+            armed,
+            takeover_profile,
+            max_turns,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected Run subcommand");
+        };
+        assert_eq!(resolve_arming_mode(armed, guide), ArmingMode::Guide);
+        assert_eq!(
+            TakeoverProfile::from(takeover_profile),
+            TakeoverProfile::Assistive
+        );
+        assert_eq!(max_turns, Some(3));
+        assert!(matches!(takeover_profile, CliTakeoverProfile::Assistive));
+
+        assert!(Cli::try_parse_from(["wingsuit", "run", "--guide", "--armed"]).is_err());
+        assert!(Cli::try_parse_from(["wingsuit", "run", "--guide", "--dry-run"]).is_err());
     }
 }

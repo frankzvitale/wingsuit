@@ -71,7 +71,7 @@ impl LocalCommandParser {
         let normalized = normalize_phrase(&lower);
 
         if is_followup_phrase(&normalized) {
-            return self.repeat_last(now_ms);
+            return self.repeat_last(cursor, now_ms);
         }
 
         let plan = parse_scroll_command(&normalized, cursor)
@@ -87,14 +87,26 @@ impl LocalCommandParser {
         Some(plan)
     }
 
-    fn repeat_last(&mut self, now_ms: u64) -> Option<LocalCommandPlan> {
+    fn repeat_last(
+        &mut self,
+        cursor: Option<ViewportPoint>,
+        now_ms: u64,
+    ) -> Option<LocalCommandPlan> {
         let last = self.last.as_mut()?;
         if now_ms.saturating_sub(last.timestamp_ms) > self.followup_window_ms {
             self.last = None;
             return None;
         }
         last.timestamp_ms = now_ms;
-        Some(last.plan.clone())
+        let mut plan = last.plan.clone();
+        if let Some(fresh_cursor) = cursor {
+            for step in &mut plan.steps {
+                if let DesktopAction::Scroll { at, .. } = &mut step.action {
+                    *at = fresh_cursor;
+                }
+            }
+        }
+        Some(plan)
     }
 }
 
@@ -122,7 +134,13 @@ fn parse_scroll_command(
     let mut parts = rest.split_whitespace();
     let direction = parts.next()?;
     let magnitude = match parts.next() {
-        Some(raw) => raw.parse::<i32>().ok()?.clamp(1, MAX_SCROLL_MAGNITUDE),
+        Some(raw) => {
+            let parsed = raw.parse::<i32>().ok()?;
+            if parsed <= 0 {
+                return None;
+            }
+            parsed.min(MAX_SCROLL_MAGNITUDE)
+        }
         None => DEFAULT_SCROLL_MAGNITUDE,
     };
     if parts.next().is_some() {
@@ -190,10 +208,10 @@ fn parse_shortcut_command(normalized: &str) -> Option<LocalCommandPlan> {
 }
 
 fn parse_press_command(original: &str, lower: &str) -> Option<LocalCommandPlan> {
-    let offset = lower.strip_prefix("press ")?.len();
-    let payload = original
-        .get(original.len().saturating_sub(offset)..)
-        .map(str::trim)?;
+    if !lower.starts_with("press ") {
+        return None;
+    }
+    let payload = original.get("press ".len()..)?.trim();
     if payload.is_empty() {
         return None;
     }
@@ -214,6 +232,9 @@ fn parse_press_command(original: &str, lower: &str) -> Option<LocalCommandPlan> 
 }
 
 fn parse_type_command(original: &str, lower: &str) -> Option<LocalCommandPlan> {
+    if matches!(lower, "type and submit" | "type and enter") {
+        return None;
+    }
     let (prefix_len, press_enter) = if lower.starts_with("type and submit ") {
         ("type and submit ".len(), true)
     } else if lower.starts_with("type and enter ") {
@@ -296,8 +317,15 @@ mod tests {
             );
         }
 
-        let repeated = parser.parse("a little more", None, 10_000);
-        assert!(repeated.is_some());
+        let fresh_cursor = ViewportPoint::new(700, 200).ok();
+        let repeated = parser.parse("a little more", fresh_cursor, 10_000);
+        assert_eq!(
+            repeated.map(|p| p.steps[0].action.clone()),
+            Some(DesktopAction::Scroll {
+                at: fresh_cursor.unwrap_or_default(),
+                delta: ScrollDelta { dx: 0, dy: 5 },
+            })
+        );
         assert!(parser.parse("again", None, 30_000).is_none());
     }
 
@@ -369,5 +397,9 @@ mod tests {
                 .parse("scroll down the email list", None, 1_000)
                 .is_none()
         );
+        assert!(parser.parse("scroll down 0", None, 1_000).is_none());
+        assert!(parser.parse("scroll down -3", None, 1_000).is_none());
+        assert!(parser.parse("type and submit", None, 1_000).is_none());
+        assert!(parser.parse("type and enter", None, 1_000).is_none());
     }
 }

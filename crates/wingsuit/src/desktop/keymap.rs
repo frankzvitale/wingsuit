@@ -117,6 +117,8 @@ fn named_key_code(name: &str) -> Option<u32> {
 fn special_key_code(name: &str) -> Option<u32> {
     match name {
         "esc" | "escape" => Some(1),
+        "minus" => Some(12),
+        "plus" | "equal" => Some(13),
         "backspace" => Some(14),
         "tab" => Some(15),
         "enter" | "return" => Some(KEY_ENTER),
@@ -301,5 +303,36 @@ mod tests {
         let (mods, triggers) = resolve_key_combination(&keys).expect("valid combo");
         assert_eq!(mods, MOD_CTRL | MOD_SHIFT);
         assert_eq!(triggers, vec![46]);
+    }
+
+    #[test]
+    fn resolves_every_local_command_shortcut() {
+        let mut parser = wingsuit_core::LocalCommandParser::default();
+        for phrase in [
+            "next tab",
+            "previous tab",
+            "new tab",
+            "close tab",
+            "reopen tab",
+            "go back",
+            "go forward",
+            "zoom in",
+            "zoom out",
+            "reset zoom",
+            "copy",
+            "paste",
+            "undo",
+            "redo",
+        ] {
+            let plan = parser.parse(phrase, None, 100).expect("shortcut plan");
+            let wingsuit_core::DesktopAction::KeyCombination { keys } = &plan.steps[0].action
+            else {
+                panic!("expected key combination for {phrase}");
+            };
+            assert!(
+                resolve_key_combination(keys).is_ok(),
+                "keymap failed for {phrase}: {keys:?}"
+            );
+        }
     }
 }

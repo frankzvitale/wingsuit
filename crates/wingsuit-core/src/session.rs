@@ -10,6 +10,7 @@ use crate::ports::{
 };
 use crate::safety::{ArmingMode, ProviderSafetyHint, SafetyGate, SafetyVerdict};
 use crate::takeover::{CursorTakeoverDetector, TakeoverProfile, TakeoverReason};
+use crate::telemetry::{SessionActivity, TurnTimings};
 use crate::viewport::ViewportPoint;
 
 /// Maximum number of ephemeral action summaries retained in local RAM history.
@@ -31,9 +32,11 @@ impl MultiTurnBudget {
         Self { max_turns: 1 }
     }
 
-    /// Budget permitting up to `max_turns` turns (minimum 1).
+    /// Budget permitting up to `max_turns` turns (clamped to at least 1).
     pub const fn new(max_turns: usize) -> Self {
-        Self { max_turns }
+        Self {
+            max_turns: if max_turns == 0 { 1 } else { max_turns },
+        }
     }
 }
 
@@ -56,6 +59,8 @@ pub struct MultiTurnReport {
     pub total_actions: usize,
     /// True when the instruction was handled by the local command grammar without cloud inference.
     pub used_local_fast_path: bool,
+    /// Numeric-only stage timings accumulated across the executed turns.
+    pub timings: TurnTimings,
 }
 
 /// Typed lifecycle phase of a [`Session`] without carrying pending payload details.
@@ -75,6 +80,16 @@ impl SessionPhase {
             Self::Active => "active",
             Self::AwaitingConfirmation => "awaiting_confirmation",
             Self::PausedByTakeover => "paused_by_takeover",
+        }
+    }
+
+    /// Maps this lifecycle phase to the compact overlay [`SessionActivity`] indicator.
+    pub const fn activity(self) -> SessionActivity {
+        match self {
+            Self::Idle => SessionActivity::Idle,
+            Self::Active => SessionActivity::Working,
+            Self::AwaitingConfirmation => SessionActivity::AwaitingConfirmation,
+            Self::PausedByTakeover => SessionActivity::Paused,
         }
     }
 }
@@ -332,10 +347,23 @@ impl Session {
         mut clock_ms: impl FnMut(u64) -> u64,
         mut should_continue: impl FnMut(usize) -> Result<bool, PortError>,
     ) -> Result<MultiTurnReport, PortError> {
+        if let SessionState::PausedByTakeover { reason } = &self.state {
+            return Ok(MultiTurnReport {
+                outcome: SessionOutcome::PausedByTakeover {
+                    reason: reason.clone(),
+                },
+                turns: 0,
+                total_actions: 0,
+                used_local_fast_path: false,
+                timings: TurnTimings::default(),
+            });
+        }
+
         let instruction = instruction.into();
         let max_turns = budget.max_turns.max(1);
         let mut turns = 0usize;
         let mut total_actions = 0usize;
+        let mut timings = TurnTimings::default();
 
         for turn_idx in 0..max_turns {
             let turn = self.run_single_turn(
@@ -349,6 +377,11 @@ impl Session {
             )?;
             turns += 1;
             total_actions += outcome_action_count(&turn.outcome);
+            timings.capture_ms = timings.capture_ms.saturating_add(turn.capture_ms);
+            timings.inference_ms = timings.inference_ms.saturating_add(turn.inference_ms);
+            timings.dispatch_ms = timings.dispatch_ms.saturating_add(turn.dispatch_ms);
+            timings.turns_executed = turns;
+            timings.used_local_fast_path = turn.used_local_fast_path;
 
             let can_continue = turn_idx + 1 < max_turns
                 && !turn.used_local_fast_path
@@ -360,6 +393,7 @@ impl Session {
                     turns,
                     total_actions,
                     used_local_fast_path: turn.used_local_fast_path,
+                    timings,
                 });
             }
         }
@@ -369,6 +403,7 @@ impl Session {
             turns,
             total_actions,
             used_local_fast_path: false,
+            timings,
         })
     }
 
@@ -394,16 +429,51 @@ impl Session {
             ));
         }
 
+        if let Some(reason) = check_takeover() {
+            self.trigger_takeover(reason.clone(), overlay)?;
+            return Ok(SingleTurnResult::terminal(
+                SessionOutcome::PausedByTakeover { reason },
+            ));
+        }
+
         self.state = SessionState::Active;
-        let frame = match capture.next_frame() {
-            Ok(frame) => frame,
-            Err(err) => {
-                self.state = SessionState::Idle;
-                return Err(err);
-            }
-        };
+        let result = self.run_active_turn(
+            instruction,
+            capture,
+            inference,
+            actuator,
+            overlay,
+            check_takeover,
+            clock_ms,
+        );
+        if result.is_err() && matches!(self.state, SessionState::Active) {
+            self.state = SessionState::Idle;
+        }
+        result
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal active-turn helper isolates state recovery on PortError"
+    )]
+    fn run_active_turn(
+        &mut self,
+        instruction: &str,
+        capture: &mut impl ScreenCapture,
+        inference: &mut impl InferenceBackend,
+        actuator: &mut impl InputActuator,
+        overlay: &mut impl OverlaySurface,
+        check_takeover: &mut impl FnMut() -> Option<String>,
+        clock_ms: &mut impl FnMut(u64) -> u64,
+    ) -> Result<SingleTurnResult, PortError> {
+        let t_capture_start = clock_ms(0);
+        let frame = capture.next_frame()?;
         let frame_ts = frame.timestamp_ms;
-        if let Some(cursor) = frame.cursor
+        let t_capture_end = clock_ms(frame_ts);
+        let capture_ms = t_capture_end.saturating_sub(t_capture_start);
+
+        if self.arming_mode.allows_actuation()
+            && let Some(cursor) = frame.cursor
             && let Some(reason) = self.observe_cursor(cursor, frame_ts, overlay)?
         {
             return Ok(SingleTurnResult::terminal(
@@ -413,9 +483,11 @@ impl Session {
             ));
         }
 
-        let now_ms = clock_ms(frame_ts);
         let (steps, mut annotations, used_local_fast_path) =
-            self.plan_turn_or_local(instruction, frame, now_ms, inference)?;
+            self.plan_turn_or_local(instruction, frame, t_capture_end, inference)?;
+        let t_infer_end = clock_ms(frame_ts);
+        let inference_ms = t_infer_end.saturating_sub(t_capture_end);
+
         let has_question_prompt = annotations
             .iter()
             .any(|ann| matches!(ann, Annotation::QuestionPrompt { .. }));
@@ -429,10 +501,14 @@ impl Session {
             check_takeover,
             clock_ms,
         )?;
+        let dispatch_ms = clock_ms(frame_ts).saturating_sub(t_infer_end);
         Ok(SingleTurnResult {
             outcome,
             used_local_fast_path,
             has_question_prompt,
+            capture_ms,
+            inference_ms,
+            dispatch_ms,
         })
     }
 
@@ -449,19 +525,16 @@ impl Session {
             return Ok((plan.steps, plan.annotations, true));
         }
 
+        // Clear any remembered local follow-up so "again" after a cloud turn never replays stale local input.
+        self.local_commands.reset();
+
         let request = TurnRequest {
             instruction: instruction.to_owned(),
             frame,
             history: self.history.iter().cloned().collect(),
             store_remote: false,
         };
-        let response = match inference.plan_turn(&request) {
-            Ok(response) => response,
-            Err(err) => {
-                self.state = SessionState::Idle;
-                return Err(err);
-            }
-        };
+        let response = inference.plan_turn(&request)?;
 
         let mut annotations = response.annotations;
         if let Some(message) = response.message {
@@ -565,6 +638,11 @@ impl Session {
                     count += 1;
                 }
             }
+        }
+
+        if let Some(reason) = check_takeover() {
+            self.trigger_takeover(reason.clone(), overlay)?;
+            return Ok(SessionOutcome::PausedByTakeover { reason });
         }
 
         overlay.render(annotations)?;
@@ -679,6 +757,9 @@ struct SingleTurnResult {
     outcome: SessionOutcome,
     used_local_fast_path: bool,
     has_question_prompt: bool,
+    capture_ms: u64,
+    inference_ms: u64,
+    dispatch_ms: u64,
 }
 
 impl SingleTurnResult {
@@ -687,6 +768,9 @@ impl SingleTurnResult {
             outcome,
             used_local_fast_path: false,
             has_question_prompt: false,
+            capture_ms: 0,
+            inference_ms: 0,
+            dispatch_ms: 0,
         }
     }
 }

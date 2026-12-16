@@ -12,7 +12,7 @@ use tokio::sync::{oneshot, watch};
 use tracing::{info, instrument, warn};
 use wingsuit_core::{
     DesktopAction, InferenceBackend, InputActuator, MultiTurnBudget, OverlaySurface, PortError,
-    ScreenCapture, Session, SessionOutcome, SessionPhase, SessionSnapshot, TurnTimings,
+    ScreenCapture, Session, SessionOutcome, SessionPhase, SessionSnapshot,
 };
 
 use crate::daemon::control::{
@@ -249,13 +249,13 @@ where
         );
         match result {
             Ok(report) => {
-                let timings = TurnTimings {
-                    total_ms: u64::try_from(turn_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    turns_executed: report.turns,
-                    used_local_fast_path: report.used_local_fast_path,
-                    ..TurnTimings::default()
-                };
+                let mut timings = report.timings;
+                timings.total_ms =
+                    u64::try_from(turn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 info!(
+                    capture_ms = timings.capture_ms,
+                    inference_ms = timings.inference_ms,
+                    dispatch_ms = timings.dispatch_ms,
                     total_ms = timings.total_ms,
                     turns = timings.turns_executed,
                     total_actions = report.total_actions,
@@ -368,7 +368,7 @@ where
     /// Configures the maximum observe->act turns per instruction (clamped to at least 1).
     #[must_use]
     pub const fn with_max_turns(mut self, max_turns: usize) -> Self {
-        self.max_turns = max_turns;
+        self.max_turns = if max_turns == 0 { 1 } else { max_turns };
         self
     }
 

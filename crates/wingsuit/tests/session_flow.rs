@@ -536,3 +536,144 @@ fn multi_turn_loop_stops_on_completion_and_question_prompt() {
     assert_eq!(q_report.turns, 1);
     assert_eq!(question_seq.calls, 1);
 }
+
+struct FailingActuator;
+
+impl InputActuator for FailingActuator {
+    fn execute(&mut self, _action: &DesktopAction) -> Result<(), PortError> {
+        Err(PortError::new("fake", "simulated actuator failure"))
+    }
+}
+
+#[test]
+fn actuator_error_resets_session_state_from_active_to_idle() {
+    let response = TurnResponse {
+        steps: vec![click_step(
+            point(500, 500),
+            "Click target",
+            ProviderSafetyHint::Regular,
+        )],
+        annotations: vec![],
+        message: None,
+    };
+    let mut rig = FakeRig::new(ArmingMode::Armed, response);
+    let mut failing = FailingActuator;
+
+    let err = rig.session.run_instruction(
+        "click target",
+        &mut rig.capture,
+        &mut rig.inference,
+        &mut failing,
+        &mut rig.overlay,
+    );
+    assert!(err.is_err());
+    assert_eq!(rig.session.state(), &SessionState::Idle);
+}
+
+#[test]
+fn multi_turn_polls_takeover_between_turns_and_reports_zero_turns_when_already_paused() {
+    let mut rig = FakeRig::new(ArmingMode::Armed, TurnResponse::default());
+    let mut seq = SequenceInference {
+        turns: VecDeque::from([
+            TurnResponse {
+                steps: vec![click_step(
+                    point(200, 200),
+                    "Turn 1",
+                    ProviderSafetyHint::Regular,
+                )],
+                annotations: vec![],
+                message: None,
+            },
+            TurnResponse {
+                steps: vec![click_step(
+                    point(300, 300),
+                    "Turn 2 should not run",
+                    ProviderSafetyHint::Regular,
+                )],
+                annotations: vec![],
+                message: None,
+            },
+        ]),
+        calls: 0,
+    };
+
+    let mut checks = 0usize;
+    let report = rig
+        .session
+        .run_multi_turn_with_hooks(
+            "two-step task",
+            MultiTurnBudget::new(4),
+            &mut rig.capture,
+            &mut seq,
+            &mut rig.actuator,
+            &mut rig.overlay,
+            || {
+                checks += 1;
+                if checks >= 4 {
+                    Some("kill switch between turns".into())
+                } else {
+                    None
+                }
+            },
+            |ts| ts,
+            |_| Ok(true),
+        )
+        .expect("takeover between turns");
+    assert!(matches!(
+        report.outcome,
+        SessionOutcome::PausedByTakeover { .. }
+    ));
+    assert_eq!(seq.calls, 1);
+
+    let already_paused = rig
+        .session
+        .run_multi_turn_with_hooks(
+            "ignored while paused",
+            MultiTurnBudget::new(4),
+            &mut rig.capture,
+            &mut seq,
+            &mut rig.actuator,
+            &mut rig.overlay,
+            || None,
+            |ts| ts,
+            |_| Ok(true),
+        )
+        .expect("already paused");
+    assert_eq!(already_paused.turns, 0);
+    assert_eq!(already_paused.total_actions, 0);
+}
+
+#[test]
+fn guide_mode_ignores_physical_cursor_movement_and_cloud_turn_resets_local_repeat() {
+    let response = TurnResponse {
+        steps: vec![click_step(
+            point(500, 500),
+            "Highlight target",
+            ProviderSafetyHint::Regular,
+        )],
+        annotations: vec![],
+        message: None,
+    };
+    let mut rig = FakeRig::new(ArmingMode::Guide, response);
+    rig.capture.frame.timestamp_ms = 1_000;
+    rig.capture.frame.cursor = Some(point(100, 100));
+    assert_eq!(
+        rig.run("scroll down 2"),
+        Ok(SessionOutcome::Guided { count: 1 })
+    );
+
+    // Moving the physical mouse widely in Guide mode must not trip automatic cursor takeover.
+    rig.capture.frame.timestamp_ms = 2_000;
+    rig.capture.frame.cursor = Some(point(850, 850));
+    assert_eq!(
+        rig.run("where is save?"),
+        Ok(SessionOutcome::Guided { count: 1 })
+    );
+
+    // Because an intervening cloud turn ran, "again" must fall through to inference rather than
+    // replaying the earlier local scroll.
+    rig.capture.frame.timestamp_ms = 3_000;
+    rig.inference.response = TurnResponse::default();
+    assert_eq!(rig.run("again"), Ok(SessionOutcome::Guided { count: 0 }));
+    assert_eq!(rig.session.snapshot().phase.activity().label(), "Idle");
+}

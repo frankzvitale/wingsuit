@@ -522,3 +522,40 @@ async fn guide_daemon_and_local_fast_path_work_over_unix_socket() {
     let _ = shutdown_tx.send(());
     assert!(daemon_task.await.expect("daemon join").is_ok());
 }
+
+#[tokio::test]
+async fn armed_daemon_with_max_turns_runs_multiple_turns_until_budget() {
+    let socket = temp_socket_path("multi-turn-budget");
+    let actuator = SharedActuator::default();
+    let overlay = SharedOverlay::default();
+    let mut daemon = DaemonServer::bind(
+        socket.clone(),
+        Session::new(ArmingMode::Armed, SafetyGate::standard()),
+        FakeCapture,
+        StaticInference {
+            response: sample_click_response(ProviderSafetyHint::Regular),
+        },
+        actuator.clone(),
+        overlay,
+    )
+    .expect("bind multi-turn daemon")
+    .with_max_turns(3);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let daemon_task = tokio::spawn(async move { daemon.serve_until(shutdown_rx).await });
+
+    let reply = send_control_request(
+        &socket,
+        &ControlRequest::Instruct {
+            instruction: "keep clicking".into(),
+        },
+    )
+    .await
+    .expect("multi-turn reply");
+    assert!(reply.ok);
+    assert!(reply.message.contains("3 turns"));
+    assert_eq!(actuator.executed.lock().expect("lock").len(), 3);
+
+    let _ = shutdown_tx.send(());
+    assert!(daemon_task.await.expect("daemon join").is_ok());
+}
