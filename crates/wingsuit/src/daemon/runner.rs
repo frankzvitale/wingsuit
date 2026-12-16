@@ -139,10 +139,11 @@ enum WorkerCommand {
         reply_tx: oneshot::Sender<ControlReply>,
     },
     SpeechOnset,
+    SpeechEnded,
     Shutdown,
 }
 
-type SpeechOnsetHook<C> = Box<dyn FnMut(&mut C) + Send>;
+type SpeechCaptureHook<C> = Box<dyn FnMut(&mut C, bool) + Send>;
 
 struct SessionWorker<C, I, A, O> {
     session: Session,
@@ -150,7 +151,7 @@ struct SessionWorker<C, I, A, O> {
     inference: I,
     actuator: A,
     overlay: O,
-    on_speech_onset: Option<SpeechOnsetHook<C>>,
+    on_speech_capture: Option<SpeechCaptureHook<C>>,
     max_turns: usize,
     started_at: Instant,
     shared: Arc<SharedState>,
@@ -175,6 +176,7 @@ where
                     break;
                 }
                 WorkerCommand::SpeechOnset => self.handle_speech_onset(),
+                WorkerCommand::SpeechEnded => self.handle_speech_ended(),
                 WorkerCommand::Request { request, reply_tx } => {
                     let reply = self.handle_request(request);
                     let _ = reply_tx.send(reply);
@@ -184,13 +186,29 @@ where
     }
 
     fn handle_speech_onset(&mut self) {
-        if self.session.snapshot().phase == SessionPhase::Idle {
-            let _ = self.overlay.render(&[Annotation::TextBanner {
-                text: format!("[{}] listening...", SessionActivity::Listening.label()),
-            }]);
+        if self.session.snapshot().phase != SessionPhase::Idle {
+            return;
         }
-        if let Some(hook) = self.on_speech_onset.as_mut() {
-            hook(&mut self.capture);
+        let _ = self.overlay.render(&[Annotation::TextBanner {
+            text: format!("[{}] listening...", SessionActivity::Listening.label()),
+        }]);
+        if let Some(hook) = self.on_speech_capture.as_mut() {
+            hook(&mut self.capture, true);
+        }
+    }
+
+    fn handle_speech_ended(&mut self) {
+        if let Some(hook) = self.on_speech_capture.as_mut() {
+            hook(&mut self.capture, false);
+        }
+        if self.session.snapshot().phase == SessionPhase::Idle {
+            let _ = self.overlay.clear();
+        }
+    }
+
+    fn invalidate_speculative_capture(&mut self) {
+        if let Some(hook) = self.on_speech_capture.as_mut() {
+            hook(&mut self.capture, false);
         }
     }
 
@@ -227,6 +245,7 @@ where
     }
 
     fn handle_abort(&mut self, reason: Option<String>) -> Result<String, PortError> {
+        self.invalidate_speculative_capture();
         let _ = self.shared.take_abort_reason();
         let detail = reason.unwrap_or_else(|| "kill switch".into());
         self.session.trigger_takeover(detail, &mut self.overlay)?;
@@ -234,6 +253,7 @@ where
     }
 
     fn handle_confirm(&mut self, approved: bool) -> Result<String, PortError> {
+        self.invalidate_speculative_capture();
         let now_ms = self.now_ms();
         let outcome = self.session.confirm_pending_at(
             approved,
@@ -245,6 +265,7 @@ where
     }
 
     fn handle_resume(&mut self) -> Result<String, PortError> {
+        self.invalidate_speculative_capture();
         self.shared.clear_abort_for_resume();
         self.session.resume(&mut self.overlay)?;
         Ok("session resumed".into())
@@ -308,7 +329,7 @@ pub struct DaemonServer<C, I, A, O> {
     actuator: Option<A>,
     overlay: Option<O>,
     voice: Option<Box<dyn VoiceDirectiveSource + Send>>,
-    on_speech_onset: Option<SpeechOnsetHook<C>>,
+    on_speech_capture: Option<SpeechCaptureHook<C>>,
     max_turns: usize,
     socket_path: PathBuf,
     listener: UnixListener,
@@ -385,7 +406,7 @@ where
             actuator: Some(actuator),
             overlay: Some(overlay),
             voice: None,
-            on_speech_onset: None,
+            on_speech_capture: None,
             max_turns: 1,
             socket_path,
             listener,
@@ -407,11 +428,14 @@ where
         self
     }
 
-    /// Registers an optional hook run on the session worker when voice speech onset is detected
-    /// (e.g., speculative desktop frame capture).
+    /// Registers an optional hook run on the session worker for voice speech capture lifecycle:
+    /// `prefetch = true` on speech onset, `prefetch = false` to invalidate cached speculative frames.
     #[must_use]
-    pub fn with_speech_onset_hook(mut self, hook: impl FnMut(&mut C) + Send + 'static) -> Self {
-        self.on_speech_onset = Some(Box::new(hook));
+    pub fn with_speech_capture_hook(
+        mut self,
+        hook: impl FnMut(&mut C, bool) + Send + 'static,
+    ) -> Self {
+        self.on_speech_capture = Some(Box::new(hook));
         self
     }
 
@@ -501,7 +525,7 @@ where
             inference,
             actuator,
             overlay,
-            on_speech_onset: self.on_speech_onset.take(),
+            on_speech_capture: self.on_speech_capture.take(),
             max_turns: self.max_turns,
             started_at: Instant::now(),
             shared: Arc::clone(&self.shared),
@@ -510,6 +534,7 @@ where
 }
 
 const VOICE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const VOICE_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 
 struct VoicePollerHandle {
     stop_tx: mpsc::Sender<()>,
@@ -538,11 +563,34 @@ fn run_voice_poll_loop(
     stop_rx: &mpsc::Receiver<()>,
 ) {
     let mut was_speaking = false;
+    let mut consecutive_errors: u32 = 0;
     while !shared.is_shutdown() {
-        poll_voice_once(voice, cmd_tx, shared, &mut was_speaking);
-        if stop_rx.recv_timeout(VOICE_POLL_INTERVAL).is_ok() {
+        let had_error = poll_voice_once(
+            voice,
+            cmd_tx,
+            shared,
+            &mut was_speaking,
+            &mut consecutive_errors,
+        );
+        let delay = if had_error {
+            VOICE_ERROR_BACKOFF
+        } else {
+            VOICE_POLL_INTERVAL
+        };
+        if stop_rx.recv_timeout(delay).is_ok() {
             break;
         }
+    }
+}
+
+fn record_voice_error(err: &PortError, consecutive_errors: &mut u32) {
+    *consecutive_errors = consecutive_errors.saturating_add(1);
+    if *consecutive_errors == 1 || (*consecutive_errors).is_multiple_of(30) {
+        warn!(
+            error = %err,
+            consecutive = *consecutive_errors,
+            "local voice pipeline error"
+        );
     }
 }
 
@@ -551,24 +599,32 @@ fn poll_voice_once(
     cmd_tx: &mpsc::Sender<WorkerCommand>,
     shared: &Arc<SharedState>,
     was_speaking: &mut bool,
-) {
+    consecutive_errors: &mut u32,
+) -> bool {
     let directive = match voice.poll_directive() {
-        Ok(dir) => dir,
+        Ok(dir) => {
+            *consecutive_errors = 0;
+            dir
+        }
         Err(err) => {
-            warn!(error = %err, "local voice pipeline error");
-            return;
+            record_voice_error(&err, consecutive_errors);
+            return true;
         }
     };
     let speaking = voice.is_speaking();
     if speaking && !*was_speaking {
         debug!("voice onset forwarded to session worker");
         let _ = cmd_tx.send(WorkerCommand::SpeechOnset);
+    } else if !speaking && *was_speaking && directive.is_none() {
+        debug!("voice ended without directive; clearing listening indicator");
+        let _ = cmd_tx.send(WorkerCommand::SpeechEnded);
     }
     *was_speaking = speaking;
 
     if let Some(directive) = directive {
         dispatch_voice_directive(directive, cmd_tx, shared);
     }
+    false
 }
 
 fn dispatch_voice_directive(

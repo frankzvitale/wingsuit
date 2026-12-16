@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use tokio::sync::{oneshot, watch};
 use wingsuit::daemon::{ControlRequest, DaemonServer, send_control_request};
 use wingsuit::voice::{
     AsrEngine, AudioRingBuffer, AudioSource, LocalVoicePipeline, RmsVad, SpeculativeScreenCapture,
-    SpeechSignal, VadConfig, VoiceDirective, VoiceDirectiveSource,
+    SpeechSignal, VadConfig, VadEvent, VoiceDirective, VoiceDirectiveSource,
 };
 use wingsuit_core::{
     Annotation, ArmingMode, DesktopAction, Frame, InferenceBackend, InputActuator, MouseButton,
@@ -186,43 +186,109 @@ impl ScreenCapture for CountingCapture {
 }
 
 #[test]
-fn speculative_capture_reuses_undamaged_frame_and_refreshes_on_video_damage() {
+fn debug_redacts_voice_directive_and_vad_event_audio() {
+    let dir = VoiceDirective::Instruction("secret bank passcode 4242".into());
+    let dir_dbg = format!("{dir:?}");
+    assert!(!dir_dbg.contains("secret bank"));
+    assert!(dir_dbg.contains("<redacted>"));
+
+    let draft = VadEvent::SpeculativeDraftReady(vec![0.123_456, -0.987_654]);
+    let draft_dbg = format!("{draft:?}");
+    assert!(!draft_dbg.contains("0.123456"));
+    assert!(draft_dbg.contains("samples: 2"));
+}
+
+#[test]
+fn short_click_below_min_speech_resets_signal_without_running_asr() {
+    let frame_len = 64;
     let calls = Arc::new(AtomicUsize::new(0));
-    let damage = Arc::new(Mutex::new(Vec::<ViewportRect>::new()));
+    let source = ScriptedAudioSource::new(vec![
+        voiced_frame(frame_len), // 32 ms (< min_speech_ms=64)
+        silent_frame(frame_len),
+        silent_frame(frame_len), // 64 ms pause -> SpeechDiscarded
+    ]);
+    let vad = RmsVad::new(frame_len, 10.0);
+    let asr = CountingAsr::new(vec!["should not run"], Arc::clone(&calls));
+    let config = VadConfig {
+        speech_threshold: 0.5,
+        speculative_pause_ms: 64,
+        commit_silence_ms: 128,
+        min_speech_ms: 64,
+        max_utterance_ms: 5_000,
+        frame_ms: 32,
+    };
     let signal = SpeechSignal::new();
+    let mut pipeline = LocalVoicePipeline::new(source, vad, asr, config, Arc::clone(&signal));
+
+    assert_eq!(pipeline.poll_directive().expect("voiced"), None);
+    assert!(signal.is_speaking());
+    let _ = pipeline.poll_directive().expect("silent 1");
+    let _ = pipeline.poll_directive().expect("silent 2");
+    assert_eq!(
+        (
+            signal.is_speaking(),
+            pipeline.is_speaking(),
+            calls.load(Ordering::Acquire)
+        ),
+        (false, false, 0)
+    );
+}
+
+#[test]
+fn speculative_capture_reuses_unchanged_epoch_and_refreshes_on_damage_or_ttl() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let damage = Arc::new(Mutex::new(vec![
+        ViewportRect::new(10, 10, 200, 200).expect("rect"),
+    ]));
+    let signal = SpeechSignal::new();
+    let damage_epoch = Arc::new(AtomicU64::new(7));
     let mut capture = SpeculativeScreenCapture::new(
         CountingCapture {
             calls: Arc::clone(&calls),
             next_damage: Arc::clone(&damage),
         },
         Arc::clone(&signal),
+        Arc::clone(&damage_epoch),
         Duration::from_secs(5),
     );
 
-    // 1. Speech onset with clean screen -> prefetches once and reuses on next_frame().
+    // 1. Even if onset frame carried prior damage, static screen (same damage_epoch) reuses cache!
     signal.mark_speech_started();
     assert!(
         capture
             .maybe_prefetch_on_speech_onset()
             .expect("prefetch 1")
     );
-    assert_eq!(calls.load(Ordering::Acquire), 1);
-    let _frame1 = capture.next_frame().expect("reuse cached frame");
+    let _ = capture.next_frame().expect("reuse cached frame");
     assert_eq!(calls.load(Ordering::Acquire), 1);
 
-    // 2. Speech onset with SPA_META_VideoDamage -> discards speculative frame and recaptures.
-    if let Ok(mut guard) = damage.lock() {
-        guard.push(ViewportRect::new(10, 10, 200, 200).expect("rect"));
-    }
+    // 2. Post-onset PipeWire frame updates damage_epoch -> discards cache and recaptures.
     signal.mark_speech_started();
-    assert!(
-        capture
-            .maybe_prefetch_on_speech_onset()
-            .expect("prefetch 2")
-    );
-    assert_eq!(calls.load(Ordering::Acquire), 2);
-    let _frame2 = capture.next_frame().expect("fresh frame on damage");
+    let _ = capture
+        .maybe_prefetch_on_speech_onset()
+        .expect("prefetch 2");
+    damage_epoch.fetch_add(1, Ordering::AcqRel);
+    let _ = capture
+        .next_frame()
+        .expect("fresh frame on post-onset damage");
     assert_eq!(calls.load(Ordering::Acquire), 3);
+
+    // 3. Expired TTL (Duration::ZERO) also forces a fresh recapture.
+    let mut zero_ttl = SpeculativeScreenCapture::new(
+        CountingCapture {
+            calls: Arc::clone(&calls),
+            next_damage: Arc::clone(&damage),
+        },
+        Arc::clone(&signal),
+        damage_epoch,
+        Duration::ZERO,
+    );
+    signal.mark_speech_started();
+    let _ = zero_ttl
+        .maybe_prefetch_on_speech_onset()
+        .expect("prefetch 3");
+    let _ = zero_ttl.next_frame().expect("fresh frame after ttl");
+    assert_eq!(calls.load(Ordering::Acquire), 5);
 }
 
 type VoiceEventQueue = Arc<Mutex<VecDeque<(bool, Option<VoiceDirective>)>>>;
@@ -284,19 +350,35 @@ impl InputActuator for RecordingActuator {
     }
 }
 
-struct RecordingOverlay(Arc<Mutex<Vec<Vec<Annotation>>>>);
+struct RecordingOverlay {
+    rendered: Arc<Mutex<Vec<Vec<Annotation>>>>,
+    clears: Arc<AtomicUsize>,
+}
 
 impl OverlaySurface for RecordingOverlay {
     fn render(&mut self, annotations: &[Annotation]) -> Result<(), PortError> {
-        if let Ok(mut guard) = self.0.lock() {
+        if let Ok(mut guard) = self.rendered.lock() {
             guard.push(annotations.to_vec());
         }
         Ok(())
     }
 
     fn clear(&mut self) -> Result<(), PortError> {
+        self.clears.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
+}
+
+async fn wait_for_state(socket: &std::path::Path, expected: &str) -> bool {
+    for _ in 0..40 {
+        if let Ok(status) = send_control_request(socket, &ControlRequest::Status).await
+            && status.state == expected
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
 }
 
 fn temp_socket_path(label: &str) -> PathBuf {
@@ -319,8 +401,10 @@ async fn daemon_voice_handles_listening_confirm_and_hands_free_stop() {
     ])));
     let executed = Arc::new(Mutex::new(Vec::new()));
     let overlay_frames = Arc::new(Mutex::new(Vec::new()));
+    let overlay_clears = Arc::new(AtomicUsize::new(0));
     let capture_calls = Arc::new(AtomicUsize::new(0));
     let signal = SpeechSignal::new();
+    let damage_epoch = Arc::new(AtomicU64::new(0));
     let (cancel_tx, cancel_rx) = watch::channel(false);
 
     let capture = SpeculativeScreenCapture::new(
@@ -329,6 +413,7 @@ async fn daemon_voice_handles_listening_confirm_and_hands_free_stop() {
             next_damage: Arc::new(Mutex::new(Vec::new())),
         },
         Arc::clone(&signal),
+        damage_epoch,
         Duration::from_secs(5),
     );
     let session = Session::new(ArmingMode::Armed, SafetyGate::conservative());
@@ -338,7 +423,10 @@ async fn daemon_voice_handles_listening_confirm_and_hands_free_stop() {
         capture,
         RiskyInference,
         RecordingActuator(Arc::clone(&executed)),
-        RecordingOverlay(Arc::clone(&overlay_frames)),
+        RecordingOverlay {
+            rendered: Arc::clone(&overlay_frames),
+            clears: Arc::clone(&overlay_clears),
+        },
         cancel_tx,
     )
     .expect("bind daemon")
@@ -346,63 +434,51 @@ async fn daemon_voice_handles_listening_confirm_and_hands_free_stop() {
         events: Arc::clone(&voice_events),
         speaking: false,
     }))
-    .with_speech_onset_hook(move |cap| {
-        signal.mark_speech_started();
-        let _ = cap.maybe_prefetch_on_speech_onset();
+    .with_speech_capture_hook(move |cap, prefetch| {
+        if prefetch {
+            signal.mark_speech_started();
+            let _ = cap.maybe_prefetch_on_speech_onset();
+        } else {
+            cap.invalidate();
+        }
     });
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
 
-    // Wait for voice instruction to hit awaiting_confirmation.
-    let mut saw_confirm = false;
-    for _ in 0..40 {
-        let status = send_control_request(&socket, &ControlRequest::Status)
-            .await
-            .expect("status");
-        if status.state == "awaiting_confirmation" {
-            saw_confirm = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(
-        saw_confirm,
-        "voice instruction should reach awaiting_confirmation"
-    );
+    assert!(wait_for_state(&socket, "awaiting_confirmation").await);
 
     // Speak "confirm" -> executes the gated action!
     if let Ok(mut guard) = voice_events.lock() {
         guard.push_back((false, Some(VoiceDirective::Confirm)));
     }
-    let mut saw_executed = false;
-    for _ in 0..40 {
-        if executed.lock().map_or(0, |g| g.len()) == 1 {
-            saw_executed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(saw_executed, "spoken confirm should execute gated action");
+    assert!(wait_for_state(&socket, "idle").await);
+    assert_eq!(executed.lock().map_or(0, |g| g.len()), 1);
 
     // Speak "stop" -> immediately sets cancel_rx and pauses by takeover!
     if let Ok(mut guard) = voice_events.lock() {
         guard.push_back((false, Some(VoiceDirective::Abort)));
     }
-    let mut saw_paused = false;
-    for _ in 0..40 {
-        let status = send_control_request(&socket, &ControlRequest::Status)
-            .await
-            .expect("status after stop");
-        if status.state == "paused_by_takeover" && *cancel_rx.borrow() {
-            saw_paused = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(saw_paused, "spoken stop must trigger takeover + cancel_rx");
+    assert!(wait_for_state(&socket, "paused_by_takeover").await);
+    assert!(*cancel_rx.borrow());
 
-    // Verify listening badge rendered and speculative capture ran only once for the spoken turn.
+    // Speak "resume", then another risky instruction, then "deny", then dropped noise click!
+    if let Ok(mut guard) = voice_events.lock() {
+        guard.push_back((false, Some(VoiceDirective::Resume)));
+        guard.push_back((
+            false,
+            Some(VoiceDirective::Instruction("delete second item".into())),
+        ));
+        guard.push_back((false, Some(VoiceDirective::Deny)));
+        guard.push_back((true, None));
+        guard.push_back((false, None));
+    }
+    assert!(wait_for_state(&socket, "idle").await);
+    // Allow trailing noise-drop SpeechEnded tick to run.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(executed.lock().map_or(0, |g| g.len()), 1);
+    assert!(overlay_clears.load(Ordering::Acquire) >= 1);
+
     let saw_listening = overlay_frames.lock().is_ok_and(|frames| {
         frames
             .iter()
@@ -410,7 +486,6 @@ async fn daemon_voice_handles_listening_confirm_and_hands_free_stop() {
             .any(|ann| matches!(ann, Annotation::TextBanner { text } if text.contains("listening")))
     });
     assert!(saw_listening, "speech onset should show listening badge");
-    assert_eq!(capture_calls.load(Ordering::Acquire), 1);
 
     let _ = shutdown_tx.send(());
     task.await.expect("join").expect("daemon clean shutdown");

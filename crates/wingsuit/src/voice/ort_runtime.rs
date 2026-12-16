@@ -120,15 +120,14 @@ fn try_build_cuda_session(
     model_path: &Path,
     threads: usize,
 ) -> Result<Session, PortError> {
-    let cuda = ort::ep::CUDA::default().build();
-    let cpu = ort::ep::CPU::default().build();
+    let cuda = ort::ep::CUDA::default().build().error_on_failure();
     Session::builder(env)
         .map_err(|err| PortError::new("ort", format!("session builder: {err}")))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|err| PortError::new("ort", format!("optimization level: {err}")))?
         .with_intra_threads(threads)
         .map_err(|err| PortError::new("ort", format!("intra threads: {err}")))?
-        .with_execution_providers([cuda, cpu])
+        .with_execution_providers([cuda])
         .map_err(|err| PortError::new("ort", format!("cuda execution provider: {err}")))?
         .commit_from_file(model_path)
         .map_err(|err| PortError::new("ort", format!("load CUDA ONNX model: {err}")))

@@ -791,6 +791,29 @@ mod tests {
     }
 
     #[test]
+    fn onnxruntime_missing_and_unset_report_non_blocking_warnings() {
+        for (ort_status, needle) in [
+            (
+                OrtRuntimeStatus::MissingPath(PathBuf::from("/missing/libonnxruntime.so")),
+                "missing library",
+            ),
+            (OrtRuntimeStatus::Unset, "ORT_DYLIB_PATH unset"),
+        ] {
+            let mut snap = healthy_niri_snapshot();
+            snap.ort_runtime = ort_status;
+            let report = evaluate_report(&snap);
+            assert!(!report.has_failures());
+            let ort_check = report
+                .checks
+                .iter()
+                .find(|c| c.name == "onnxruntime")
+                .expect("onnxruntime check");
+            assert_eq!(ort_check.status, CheckStatus::Warn);
+            assert!(ort_check.detail.contains(needle));
+        }
+    }
+
+    #[test]
     fn niri_rule_parser_requires_uncommented_layer_rule_with_hide_kind() {
         let valid = r#"
             layer-rule {

@@ -2,6 +2,7 @@
 //! PipeWire mic -> bounded ring buffer -> speculative VAD -> Parakeet TDT ASR -> voice directives,
 //! paired with speculative frame capture on speech onset (`SPA_META_VideoDamage` aware).
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,7 +20,9 @@ use crate::voice::vad::{SpeculativeVadTracker, VadConfig, VadEngine, VadEvent};
 pub const DEFAULT_SPECULATIVE_FRAME_TTL: Duration = Duration::from_millis(2_500);
 
 /// High-level directive parsed from a local voice transcript.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// [`fmt::Debug`] intentionally redacts [`Self::Instruction`] so spoken instructions never leak into logs.
+#[derive(Clone, PartialEq, Eq)]
 pub enum VoiceDirective {
     /// Hands-free approval of a pending `SafetyGate` confirmation.
     Confirm,
@@ -33,6 +36,22 @@ pub enum VoiceDirective {
     Instruction(String),
 }
 
+impl fmt::Debug for VoiceDirective {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Confirm => f.write_str("Confirm"),
+            Self::Deny => f.write_str("Deny"),
+            Self::Abort => f.write_str("Abort"),
+            Self::Resume => f.write_str("Resume"),
+            Self::Instruction(text) => f
+                .debug_struct("Instruction")
+                .field("text", &"<redacted>")
+                .field("len", &text.len())
+                .finish(),
+        }
+    }
+}
+
 /// Classifies a transcribed voice utterance into a control command or regular instruction.
 pub fn parse_voice_directive(transcript: &str) -> Option<VoiceDirective> {
     let trimmed = transcript.trim();
@@ -44,7 +63,9 @@ pub fn parse_voice_directive(transcript: &str) -> Option<VoiceDirective> {
         "confirm" | "approve" | "yes confirm" | "yes proceed" | "proceed" => {
             Some(VoiceDirective::Confirm)
         }
-        "deny" | "reject" | "no deny" | "do not proceed" => Some(VoiceDirective::Deny),
+        "deny" | "reject" | "no deny" | "do not proceed" | "don t proceed" => {
+            Some(VoiceDirective::Deny)
+        }
         "stop" | "abort" | "cancel" | "hands off" | "stop now" => Some(VoiceDirective::Abort),
         "resume" | "continue" => Some(VoiceDirective::Resume),
         _ => Some(VoiceDirective::Instruction(trimmed.to_owned())),
@@ -124,7 +145,7 @@ pub struct LocalVoicePipeline<S, V, A> {
     tracker: SpeculativeVadTracker,
     frame_scratch: Vec<f32>,
     speculative_transcript: Option<String>,
-    pending_directives: Vec<VoiceDirective>,
+    pending_directives: VecDeque<VoiceDirective>,
     speech_signal: Arc<SpeechSignal>,
 }
 
@@ -164,7 +185,7 @@ where
             tracker: SpeculativeVadTracker::new(vad_config),
             frame_scratch: Vec::with_capacity(frame_size),
             speculative_transcript: None,
-            pending_directives: Vec::new(),
+            pending_directives: VecDeque::new(),
             speech_signal,
         }
     }
@@ -183,8 +204,15 @@ where
         let _ = self.source.drain_into(&mut self.ring)?;
         let frame_size = self.vad.frame_size();
         while self.ring.pop_frame(frame_size, &mut self.frame_scratch) {
-            let prob = self.vad.speech_probability(&self.frame_scratch)?;
-            let events = self.tracker.push_frame(&self.frame_scratch, prob);
+            let prob = self.vad.speech_probability(&self.frame_scratch);
+            let events = match prob {
+                Ok(p) => self.tracker.push_frame(&self.frame_scratch, p),
+                Err(err) => {
+                    self.frame_scratch.fill(0.0);
+                    return Err(err);
+                }
+            };
+            self.frame_scratch.fill(0.0);
             for event in events {
                 self.handle_vad_event(event)?;
             }
@@ -204,13 +232,19 @@ where
                     samples = pcm.len(),
                     "running speculative ASR on speech pause"
                 );
-                let text = self.asr.transcribe(&pcm)?;
+                let result = self.asr.transcribe(&pcm);
                 pcm.fill(0.0);
-                self.speculative_transcript = Some(text);
+                self.speculative_transcript = Some(result?);
             }
             VadEvent::SpeechResumed => {
                 debug!("speech resumed before commit; discarding speculative draft");
                 self.speculative_transcript = None;
+            }
+            VadEvent::SpeechDiscarded => {
+                debug!("sub-threshold voice click/pop discarded");
+                self.speculative_transcript = None;
+                self.speech_signal.mark_speech_ended();
+                self.vad.reset();
             }
             VadEvent::UtteranceFinalized {
                 mut audio,
@@ -218,11 +252,10 @@ where
             } => {
                 self.speech_signal.mark_speech_ended();
                 self.vad.reset();
-                let transcript =
-                    self.resolve_final_transcript(&audio, matches_speculative_draft)?;
+                let result = self.resolve_final_transcript(&audio, matches_speculative_draft);
                 audio.fill(0.0);
-                if let Some(directive) = parse_voice_directive(&transcript) {
-                    self.pending_directives.push(directive);
+                if let Some(directive) = parse_voice_directive(&result?) {
+                    self.pending_directives.push_back(directive);
                 }
             }
         }
@@ -251,10 +284,7 @@ where
 {
     fn poll_directive(&mut self) -> Result<Option<VoiceDirective>, PortError> {
         self.step()?;
-        if self.pending_directives.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(self.pending_directives.remove(0)))
+        Ok(self.pending_directives.pop_front())
     }
 
     fn is_speaking(&self) -> bool {
@@ -284,13 +314,14 @@ where
 }
 
 /// [`ScreenCapture`] decorator that pre-captures a desktop frame on voice speech onset and
-/// serves it immediately at utterance end unless `SPA_META_VideoDamage` invalidated the screen.
+/// serves it immediately at utterance end unless new PipeWire frames/damage arrived while speaking.
 pub struct SpeculativeScreenCapture<C> {
     inner: C,
     signal: Arc<SpeechSignal>,
+    damage_epoch: Arc<AtomicU64>,
     ttl: Duration,
     last_prefetched_epoch: u64,
-    cached: Option<(Instant, Frame)>,
+    cached: Option<(Instant, u64, Frame)>,
 }
 
 impl<C> fmt::Debug for SpeculativeScreenCapture<C> {
@@ -303,11 +334,18 @@ impl<C> fmt::Debug for SpeculativeScreenCapture<C> {
 }
 
 impl<C: ScreenCapture> SpeculativeScreenCapture<C> {
-    /// Wraps `inner` with speculative speech-onset pre-capture driven by `signal`.
-    pub fn new(inner: C, signal: Arc<SpeechSignal>, ttl: Duration) -> Self {
+    /// Wraps `inner` with speculative speech-onset pre-capture driven by `signal` and
+    /// invalidated whenever `damage_epoch` increments after capture.
+    pub fn new(
+        inner: C,
+        signal: Arc<SpeechSignal>,
+        damage_epoch: Arc<AtomicU64>,
+        ttl: Duration,
+    ) -> Self {
         Self {
             inner,
             signal,
+            damage_epoch,
             ttl,
             last_prefetched_epoch: 0,
             cached: None,
@@ -325,32 +363,34 @@ impl<C: ScreenCapture> SpeculativeScreenCapture<C> {
             return Ok(false);
         }
         let frame = self.inner.next_frame()?;
+        let post_capture_damage = self.damage_epoch.load(Ordering::Acquire);
         self.last_prefetched_epoch = epoch;
-        self.cached = Some((Instant::now(), frame));
+        self.cached = Some((Instant::now(), post_capture_damage, frame));
         debug!(
             epoch,
+            damage_epoch = post_capture_damage,
             "speculatively captured desktop frame on speech onset"
         );
         Ok(true)
     }
 
-    /// Invalidates any cached speculative frame (e.g., when compositor damage or takeover occurs).
+    /// Invalidates any cached speculative frame (e.g., on takeover, confirm/deny, or speech abort).
     pub fn invalidate(&mut self) {
         self.cached = None;
     }
 
-    /// Returns whether a valid, undamaged speculative frame is currently cached.
+    /// Returns whether a valid speculative frame is cached with no post-capture screen updates.
     fn take_fresh_cached(&mut self) -> Option<Frame> {
-        let (captured_at, frame) = self.cached.take()?;
+        let (captured_at, captured_damage_epoch, frame) = self.cached.take()?;
         let fresh = captured_at.elapsed() <= self.ttl;
-        let undamaged = frame.damage.is_empty();
-        if fresh && undamaged {
+        let current_damage = self.damage_epoch.load(Ordering::Acquire);
+        let unchanged = current_damage == captured_damage_epoch;
+        if fresh && unchanged {
             Some(frame)
         } else {
             debug!(
                 fresh,
-                damage_count = frame.damage.len(),
-                "discarding stale or damaged speculative frame"
+                unchanged, "discarding stale or post-onset damaged speculative frame"
             );
             None
         }

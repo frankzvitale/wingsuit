@@ -61,6 +61,9 @@ impl Drop for PipeWireMicCapture {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.ring.clear_and_zeroize();
+        }
     }
 }
 
@@ -97,18 +100,21 @@ impl PipeWireMicCapture {
 
 impl AudioSource for PipeWireMicCapture {
     fn drain_into(&mut self, buffer: &mut AudioRingBuffer) -> Result<usize, PortError> {
-        let mut guard = self
-            .shared
-            .lock()
-            .map_err(|_| PortError::new("voice", "microphone buffer lock poisoned"))?;
-        if let Some(err) = guard.error.as_ref() {
-            return Err(PortError::new("voice", err.clone()));
-        }
-        if guard.closed && guard.ring.is_empty() {
-            return Err(PortError::new("voice", "PipeWire microphone stream closed"));
-        }
-        let mut temp = Vec::with_capacity(guard.ring.len());
-        guard.ring.drain_into(&mut temp);
+        let mut temp = {
+            let mut guard = self
+                .shared
+                .lock()
+                .map_err(|_| PortError::new("voice", "microphone buffer lock poisoned"))?;
+            if let Some(err) = guard.error.as_ref() {
+                return Err(PortError::new("voice", err.clone()));
+            }
+            if guard.closed && guard.ring.is_empty() {
+                return Err(PortError::new("voice", "PipeWire microphone stream closed"));
+            }
+            let mut temp = Vec::with_capacity(guard.ring.len());
+            guard.ring.drain_into(&mut temp);
+            temp
+        };
         let count = temp.len();
         buffer.push_samples(&temp);
         temp.fill(0.0);
@@ -182,7 +188,7 @@ fn run_mic_loop(
         .connect(
             Direction::Input,
             None,
-            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS,
+            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
             &mut params,
         )
         .map_err(|err| PortError::new("voice", format!("connect PipeWire mic stream: {err}")))?;

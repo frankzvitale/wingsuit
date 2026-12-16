@@ -87,6 +87,7 @@ impl VadEngine for RmsVad {
 /// Silero VAD v5 ONNX adapter backed by the shared `ort` runtime.
 pub struct SileroVadOrt {
     session: Session,
+    sr_is_scalar: bool,
     state: Vec<f32>,
     context: Vec<f32>,
 }
@@ -110,8 +111,15 @@ impl SileroVadOrt {
     /// Returns [`PortError`] if the file is missing or ONNX session initialization fails.
     pub fn from_file(model_path: &Path) -> Result<Self, PortError> {
         let session = build_ort_session(model_path, 1)?;
+        let sr_is_scalar = session
+            .inputs()
+            .iter()
+            .find(|input| input.name() == "sr")
+            .and_then(|input| input.dtype().tensor_shape())
+            .is_none_or(|shape| shape.is_empty());
         Ok(Self {
             session,
+            sr_is_scalar,
             state: vec![0.0_f32; SILERO_STATE_LEN],
             context: vec![0.0_f32; SILERO_CONTEXT_SAMPLES],
         })
@@ -137,16 +145,18 @@ impl VadEngine for SileroVadOrt {
         let mut input_buf = Vec::with_capacity(SILERO_CONTEXT_SAMPLES + VAD_FRAME_SAMPLES);
         input_buf.extend_from_slice(&self.context);
         input_buf.extend_from_slice(frame_16k);
-        if let Some(tail) = frame_16k.get(VAD_FRAME_SAMPLES - SILERO_CONTEXT_SAMPLES..) {
-            self.context.copy_from_slice(tail);
-        }
 
         let input_tensor = Tensor::from_array(([1_usize, input_buf.len()], input_buf))
             .map_err(|err| PortError::new("vad", format!("input tensor: {err}")))?;
         let state_tensor = Tensor::from_array(([2_usize, 1, 128], self.state.clone()))
             .map_err(|err| PortError::new("vad", format!("state tensor: {err}")))?;
-        let sr_tensor = Tensor::from_array(([1_usize], vec![i64::from(VOICE_SAMPLE_RATE_HZ)]))
-            .map_err(|err| PortError::new("vad", format!("sr tensor: {err}")))?;
+        let sr_value = i64::from(VOICE_SAMPLE_RATE_HZ);
+        let sr_tensor = if self.sr_is_scalar {
+            Tensor::from_array(([0_usize; 0], vec![sr_value]))
+        } else {
+            Tensor::from_array(([1_usize], vec![sr_value]))
+        }
+        .map_err(|err| PortError::new("vad", format!("sr tensor: {err}")))?;
 
         let outputs = self
             .session
@@ -167,13 +177,25 @@ impl VadEngine for SileroVadOrt {
             .copied()
             .unwrap_or(0.0);
 
-        if let Some(next_state) = outputs.get("stateN") {
-            let (_, state_slice) = next_state
-                .try_extract_tensor::<f32>()
-                .map_err(|err| PortError::new("vad", format!("extract stateN: {err}")))?;
-            if state_slice.len() == self.state.len() {
-                self.state.copy_from_slice(state_slice);
-            }
+        let next_state = outputs
+            .get("stateN")
+            .ok_or_else(|| PortError::new("vad", "Silero VAD missing `stateN` tensor"))?;
+        let (_, state_slice) = next_state
+            .try_extract_tensor::<f32>()
+            .map_err(|err| PortError::new("vad", format!("extract stateN: {err}")))?;
+        if state_slice.len() != self.state.len() {
+            return Err(PortError::new(
+                "vad",
+                format!(
+                    "Silero VAD unexpected stateN length {} (expected {})",
+                    state_slice.len(),
+                    self.state.len()
+                ),
+            ));
+        }
+        self.state.copy_from_slice(state_slice);
+        if let Some(tail) = frame_16k.get(VAD_FRAME_SAMPLES - SILERO_CONTEXT_SAMPLES..) {
+            self.context.copy_from_slice(tail);
         }
 
         Ok(prob.clamp(0.0, 1.0))
@@ -216,7 +238,9 @@ impl Default for VadConfig {
 }
 
 /// Typed transition events emitted by [`SpeculativeVadTracker`].
-#[derive(Debug, Clone, PartialEq)]
+///
+/// [`fmt::Debug`] intentionally redacts raw PCM buffers to their sample length.
+#[derive(Clone, PartialEq)]
 pub enum VadEvent {
     /// User started speaking (triggers speculative frame capture and Listening badge).
     SpeechStarted,
@@ -224,12 +248,36 @@ pub enum VadEvent {
     SpeculativeDraftReady(Vec<f32>),
     /// User resumed speaking before commit silence: discard any speculative draft.
     SpeechResumed,
+    /// Short click/pop below `min_speech_ms` was discarded (clears Listening state and VAD hidden state).
+    SpeechDiscarded,
     /// Utterance finalized (`commit_silence_ms` or `max_utterance_ms`).
     /// `matches_speculative_draft` is `true` when no new voiced frames arrived after the last draft.
     UtteranceFinalized {
         audio: Vec<f32>,
         matches_speculative_draft: bool,
     },
+}
+
+impl fmt::Debug for VadEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SpeechStarted => f.write_str("SpeechStarted"),
+            Self::SpeculativeDraftReady(pcm) => f
+                .debug_struct("SpeculativeDraftReady")
+                .field("samples", &pcm.len())
+                .finish(),
+            Self::SpeechResumed => f.write_str("SpeechResumed"),
+            Self::SpeechDiscarded => f.write_str("SpeechDiscarded"),
+            Self::UtteranceFinalized {
+                audio,
+                matches_speculative_draft,
+            } => f
+                .debug_struct("UtteranceFinalized")
+                .field("samples", &audio.len())
+                .field("matches_speculative_draft", matches_speculative_draft)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,7 +311,8 @@ impl fmt::Debug for SpeculativeVadTracker {
 
 impl SpeculativeVadTracker {
     /// Creates a new speculative VAD tracker from `config`.
-    pub fn new(config: VadConfig) -> Self {
+    pub fn new(mut config: VadConfig) -> Self {
+        config.frame_ms = config.frame_ms.max(1);
         Self {
             config,
             state: TrackerState::Silent,
@@ -323,7 +372,7 @@ impl SpeculativeVadTracker {
         if !is_speech && self.silence_ms >= self.config.speculative_pause_ms {
             if self.voiced_ms < self.config.min_speech_ms {
                 self.reset();
-                return Vec::new();
+                return vec![VadEvent::SpeechDiscarded];
             }
             self.state = TrackerState::SpeculativePause;
             self.draft_emitted_clean = true;
@@ -367,10 +416,11 @@ impl SpeculativeVadTracker {
 
     fn finalize_utterance(&mut self, matches_speculative_draft: bool) -> Vec<VadEvent> {
         let meets_min = self.voiced_ms >= self.config.min_speech_ms;
-        let audio = std::mem::take(&mut self.utterance_pcm);
+        let mut audio = std::mem::take(&mut self.utterance_pcm);
         self.reset();
         if !meets_min {
-            return Vec::new();
+            audio.fill(0.0);
+            return vec![VadEvent::SpeechDiscarded];
         }
         vec![VadEvent::UtteranceFinalized {
             audio,

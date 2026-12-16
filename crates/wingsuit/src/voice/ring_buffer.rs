@@ -117,6 +117,12 @@ impl AudioRingBuffer {
     }
 }
 
+impl Drop for AudioRingBuffer {
+    fn drop(&mut self) {
+        self.clear_and_zeroize();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

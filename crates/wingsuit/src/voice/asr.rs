@@ -25,8 +25,9 @@ const FFT_SIZE: usize = 512;
 const WIN_LENGTH: usize = 400; // 25 ms @ 16 kHz
 const HOP_LENGTH: usize = 160; // 10 ms @ 16 kHz
 const PRE_EMPHASIS: f32 = 0.97;
-const LOG_FLOOR: f32 = 1e-5;
+const LOG_FLOOR: f32 = 5.960_464_5e-8; // 2^-24 (NeMo log_zero_guard_value)
 const MAX_SYMBOLS_PER_STEP: usize = 8;
+const DECODER_STATE_LEN: usize = 2 * 640;
 
 /// Narrow seam for local speech transcription over 16 kHz mono `f32` PCM audio.
 pub trait AsrEngine {
@@ -129,8 +130,16 @@ impl ParakeetTdtOrt {
     /// Returns [`PortError`] if required model files are missing or ONNX loading fails.
     pub fn from_dir(model_dir: &Path) -> Result<Self, PortError> {
         let paths = ParakeetModelPaths::from_dir(model_dir)?;
-        let vocab = load_vocab(&paths.vocab)?;
-        let blank_id = vocab.len().saturating_sub(1);
+        Self::from_paths(&paths)
+    }
+
+    /// Loads Parakeet TDT v3 ONNX models and vocabulary from pre-validated [`ParakeetModelPaths`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if vocabulary parsing or ONNX session creation fails.
+    pub fn from_paths(paths: &ParakeetModelPaths) -> Result<Self, PortError> {
+        let (vocab, blank_id) = load_vocab_with_blank(&paths.vocab)?;
         let encoder = build_ort_session(&paths.encoder, 4)?;
         let decoder_joint = build_ort_session(&paths.decoder_joint, 2)?;
         Ok(Self {
@@ -148,7 +157,7 @@ impl ParakeetTdtOrt {
         &mut self,
         mel: &[f32],
         frames: usize,
-    ) -> Result<(Vec<f32>, usize, usize), PortError> {
+    ) -> Result<(Vec<f32>, usize, usize, usize), PortError> {
         let signal = Tensor::from_array(([1_usize, PARAKEET_N_MELS, frames], mel.to_vec()))
             .map_err(|err| PortError::new("asr", format!("encoder signal tensor: {err}")))?;
         #[expect(clippy::cast_possible_wrap, reason = "frames < 10_000")]
@@ -170,30 +179,37 @@ impl ParakeetTdtOrt {
             .map_err(|err| PortError::new("asr", format!("extract encoder outputs: {err}")))?;
 
         let enc_dim = usize::try_from(shape.get(1).copied().unwrap_or(0)).unwrap_or(0);
-        let enc_frames = usize::try_from(shape.get(2).copied().unwrap_or(0)).unwrap_or(0);
-        if enc_dim == 0 || enc_frames == 0 {
+        let stride_frames = usize::try_from(shape.get(2).copied().unwrap_or(0)).unwrap_or(0);
+        if enc_dim == 0 || stride_frames == 0 {
             return Err(PortError::new(
                 "asr",
                 "Parakeet encoder produced empty output",
             ));
         }
-        Ok((data.to_vec(), enc_dim, enc_frames))
+        let valid_frames = outputs
+            .get("encoded_lengths")
+            .and_then(|val| val.try_extract_tensor::<i64>().ok())
+            .and_then(|(_, lens)| lens.first().copied())
+            .and_then(|n| usize::try_from(n).ok())
+            .map_or(stride_frames, |n| n.min(stride_frames));
+        Ok((data.to_vec(), enc_dim, stride_frames, valid_frames))
     }
 
     fn decode_greedy(
         &mut self,
         enc_data: &[f32],
         enc_dim: usize,
-        enc_frames: usize,
+        stride_frames: usize,
+        valid_frames: usize,
     ) -> Result<Vec<usize>, PortError> {
-        let mut state_1 = vec![0.0_f32; 2 * 640];
-        let mut state_2 = vec![0.0_f32; 2 * 640];
+        let mut state_1 = vec![0.0_f32; DECODER_STATE_LEN];
+        let mut state_2 = vec![0.0_f32; DECODER_STATE_LEN];
         let mut last_token = self.blank_id;
         let mut emitted = Vec::new();
         let mut frame_idx = 0_usize;
 
-        while frame_idx < enc_frames {
-            let enc_step = slice_encoder_frame(enc_data, enc_dim, enc_frames, frame_idx);
+        while frame_idx < valid_frames {
+            let enc_step = slice_encoder_frame(enc_data, enc_dim, stride_frames, frame_idx);
             let step_advance = self.decode_one_frame(
                 &enc_step,
                 &mut last_token,
@@ -269,21 +285,32 @@ impl ParakeetTdtOrt {
             .map_err(|err| PortError::new("asr", format!("extract logits: {err}")))?;
 
         let vocab_size = self.vocab.len();
+        let expected_logits = vocab_size + self.durations.len();
+        if logits.len() < expected_logits {
+            return Err(PortError::new(
+                "asr",
+                format!(
+                    "decoder_joint logits length {} smaller than vocab ({vocab_size}) + durations ({})",
+                    logits.len(),
+                    self.durations.len()
+                ),
+            ));
+        }
         let token_logits = logits.get(..vocab_size).unwrap_or(logits);
-        let dur_logits = logits.get(vocab_size..).unwrap_or(&[]);
+        let dur_logits = logits.get(vocab_size..expected_logits).unwrap_or(&[]);
         let token_id = argmax_index(token_logits).unwrap_or(self.blank_id);
         let dur_idx = argmax_index(dur_logits).unwrap_or(0);
         let dur_step = self.durations.get(dur_idx).copied().unwrap_or(1);
 
-        let next_s1 = extract_state(&outputs, "output_states_1", state_1)?;
-        let next_s2 = extract_state(&outputs, "output_states_2", state_2)?;
+        let next_s1 = extract_state(&outputs, "output_states_1", DECODER_STATE_LEN)?;
+        let next_s2 = extract_state(&outputs, "output_states_2", DECODER_STATE_LEN)?;
         Ok((token_id, dur_step, next_s1, next_s2))
     }
 }
 
 impl AsrEngine for ParakeetTdtOrt {
     fn transcribe(&mut self, samples_16k: &[f32]) -> Result<String, PortError> {
-        if samples_16k.len() < WIN_LENGTH {
+        if samples_16k.is_empty() {
             return Ok(String::new());
         }
         let (mel, frames) =
@@ -291,8 +318,8 @@ impl AsrEngine for ParakeetTdtOrt {
         if frames == 0 {
             return Ok(String::new());
         }
-        let (enc_data, enc_dim, enc_frames) = self.run_encoder(&mel, frames)?;
-        let tokens = self.decode_greedy(&enc_data, enc_dim, enc_frames)?;
+        let (enc_data, enc_dim, stride_frames, valid_frames) = self.run_encoder(&mel, frames)?;
+        let tokens = self.decode_greedy(&enc_data, enc_dim, stride_frames, valid_frames)?;
         Ok(detokenize_sentencepiece(&tokens, &self.vocab))
     }
 }
@@ -300,17 +327,24 @@ impl AsrEngine for ParakeetTdtOrt {
 fn extract_state(
     outputs: &ort::session::SessionOutputs<'_>,
     name: &str,
-    fallback: &[f32],
+    expected_len: usize,
 ) -> Result<Vec<f32>, PortError> {
-    match outputs.get(name) {
-        Some(value) => {
-            let (_, data) = value
-                .try_extract_tensor::<f32>()
-                .map_err(|err| PortError::new("asr", format!("extract {name}: {err}")))?;
-            Ok(data.to_vec())
-        }
-        None => Ok(fallback.to_vec()),
+    let value = outputs
+        .get(name)
+        .ok_or_else(|| PortError::new("asr", format!("decoder_joint missing `{name}`")))?;
+    let (_, data) = value
+        .try_extract_tensor::<f32>()
+        .map_err(|err| PortError::new("asr", format!("extract {name}: {err}")))?;
+    if data.len() != expected_len {
+        return Err(PortError::new(
+            "asr",
+            format!(
+                "decoder_joint `{name}` length {} != expected {expected_len}",
+                data.len()
+            ),
+        ));
     }
+    Ok(data.to_vec())
 }
 
 fn slice_encoder_frame(
@@ -335,7 +369,8 @@ fn argmax_index(values: &[f32]) -> Option<usize> {
         .map(|(idx, _)| idx)
 }
 
-/// Parses a `NeMo` / `SentencePiece` `vocab.txt` (`<token> <id>` or one token per line).
+/// Parses a `NeMo` / `SentencePiece` `vocab.txt` (`<token> <id>` or one token per line),
+/// respecting declared integer IDs when present.
 ///
 /// # Errors
 ///
@@ -343,21 +378,47 @@ fn argmax_index(values: &[f32]) -> Option<usize> {
 pub fn load_vocab(path: &Path) -> Result<Vec<String>, PortError> {
     let raw = fs::read_to_string(path)
         .map_err(|err| PortError::new("asr", format!("read vocab {}: {err}", path.display())))?;
-    let tokens: Vec<String> = raw
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(parse_vocab_line)
-        .collect();
-    if tokens.is_empty() {
-        return Err(PortError::new("asr", "Parakeet vocabulary file is empty"));
-    }
-    Ok(tokens)
+    parse_vocab_str(&raw)
 }
 
-fn parse_vocab_line(line: &str) -> String {
+/// Parses raw `vocab.txt` text into an index-aligned token vector.
+///
+/// # Errors
+///
+/// Returns [`PortError`] if no tokens are present.
+pub fn parse_vocab_str(raw: &str) -> Result<Vec<String>, PortError> {
+    let mut entries = Vec::new();
+    for (line_idx, line) in raw.lines().filter(|line| !line.is_empty()).enumerate() {
+        let (token, id) = parse_vocab_line(line, line_idx);
+        entries.push((id, token));
+    }
+    if entries.is_empty() {
+        return Err(PortError::new("asr", "Parakeet vocabulary file is empty"));
+    }
+    let max_id = entries.iter().map(|(id, _)| *id).max().unwrap_or(0);
+    let mut vocab = vec![String::new(); max_id + 1];
+    for (id, token) in entries {
+        if let Some(slot) = vocab.get_mut(id) {
+            *slot = token;
+        }
+    }
+    Ok(vocab)
+}
+
+fn load_vocab_with_blank(path: &Path) -> Result<(Vec<String>, usize), PortError> {
+    let mut vocab = load_vocab(path)?;
+    if let Some(pos) = vocab.iter().position(|tok| tok == "<blk>") {
+        return Ok((vocab, pos));
+    }
+    let blank_id = vocab.len();
+    vocab.push("<blk>".into());
+    Ok((vocab, blank_id))
+}
+
+fn parse_vocab_line(line: &str, fallback_id: usize) -> (String, usize) {
     line.rsplit_once(' ')
-        .filter(|(_, id)| id.parse::<usize>().is_ok())
-        .map_or_else(|| line.to_owned(), |(tok, _)| tok.to_owned())
+        .and_then(|(tok, id)| id.parse::<usize>().ok().map(|idx| (tok.to_owned(), idx)))
+        .unwrap_or_else(|| (line.to_owned(), fallback_id))
 }
 
 /// Reconstructs clean UTF-8 text from `SentencePiece` token IDs (`▁` -> space).
@@ -374,26 +435,41 @@ pub fn detokenize_sentencepiece(token_ids: &[usize], vocab: &[String]) -> String
     out.trim().to_owned()
 }
 
-/// Computes normalized `[n_mels, frames]` log-mel spectrogram features from 16 kHz mono PCM.
+/// Computes `NeMo`-compatible `center=True` normalized `[n_mels, frames]` log-mel spectrogram
+/// features from 16 kHz mono PCM.
 pub fn extract_log_mel_features(
     samples: &[f32],
     mel_filters: &[Vec<f32>],
     hann_window: &[f32],
 ) -> (Vec<f32>, usize) {
     let n_mels = mel_filters.len();
-    if samples.len() < WIN_LENGTH || n_mels == 0 {
+    if samples.is_empty() || n_mels == 0 {
         return (Vec::new(), 0);
     }
 
     let pre = apply_pre_emphasis(samples);
-    let frames = (pre.len() - WIN_LENGTH) / HOP_LENGTH + 1;
+    let pad = FFT_SIZE / 2;
+    let mut padded = vec![0.0_f32; pre.len() + 2 * pad];
+    if let Some(dst) = padded.get_mut(pad..pad + pre.len()) {
+        dst.copy_from_slice(&pre);
+    }
+
+    let frames = pre.len() / HOP_LENGTH + 1;
+    let win_offset = (FFT_SIZE - WIN_LENGTH) / 2;
     let mut features = vec![0.0_f32; n_mels * frames];
     let mut fft_re = vec![0.0_f32; FFT_SIZE];
     let mut fft_im = vec![0.0_f32; FFT_SIZE];
 
     for frame_idx in 0..frames {
-        let start = frame_idx * HOP_LENGTH;
-        fill_windowed_frame(&pre, start, hann_window, &mut fft_re, &mut fft_im);
+        let start = frame_idx * HOP_LENGTH + win_offset;
+        fill_windowed_frame(
+            &padded,
+            start,
+            win_offset,
+            hann_window,
+            &mut fft_re,
+            &mut fft_im,
+        );
         radix2_fft(&mut fft_re, &mut fft_im);
         accumulate_mel_bins(
             &fft_re,
@@ -419,16 +495,20 @@ fn apply_pre_emphasis(samples: &[f32]) -> Vec<f32> {
 }
 
 fn fill_windowed_frame(
-    pre: &[f32],
+    padded: &[f32],
     start: usize,
+    win_offset: usize,
     window: &[f32],
     fft_re: &mut [f32],
     fft_im: &mut [f32],
 ) {
     fft_re.fill(0.0);
     fft_im.fill(0.0);
-    for (i, (&w, dst)) in window.iter().zip(fft_re.iter_mut()).enumerate() {
-        let sample = pre.get(start + i).copied().unwrap_or(0.0);
+    let Some(dst_slice) = fft_re.get_mut(win_offset..win_offset + window.len()) else {
+        return;
+    };
+    for (i, (&w, dst)) in window.iter().zip(dst_slice.iter_mut()).enumerate() {
+        let sample = padded.get(start + i).copied().unwrap_or(0.0);
         *dst = sample * w;
     }
 }
@@ -463,13 +543,15 @@ fn normalize_mel_channels(features: &mut [f32], n_mels: usize, frames: usize) {
         return;
     }
     #[expect(clippy::cast_precision_loss, reason = "frames < 10_000")]
-    let denom = frames as f32;
+    let mean_denom = frames as f32;
+    #[expect(clippy::cast_precision_loss, reason = "frames < 10_000")]
+    let var_denom = (frames - 1) as f32; // PyTorch/NeMo unbiased std (ddof = 1)
     for m in 0..n_mels {
         let Some(row) = features.get_mut(m * frames..(m + 1) * frames) else {
             continue;
         };
-        let mean: f32 = row.iter().sum::<f32>() / denom;
-        let var: f32 = row.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / denom;
+        let mean: f32 = row.iter().sum::<f32>() / mean_denom;
+        let var: f32 = row.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / var_denom;
         let inv_std = 1.0 / (var.sqrt() + 1e-5);
         for v in row {
             *v = (*v - mean) * inv_std;
@@ -490,15 +572,15 @@ pub fn build_hann_window(len: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Builds a triangular Slaney-style mel filterbank (`[n_mels][fft_size/2 + 1]`).
+/// Builds a Slaney-scale, area-normalized triangular mel filterbank (`[n_mels][fft_size/2 + 1]`).
 pub fn build_mel_filterbank(n_mels: usize, fft_size: usize, sample_rate_hz: u32) -> Vec<Vec<f32>> {
     let n_bins = fft_size / 2 + 1;
     #[expect(clippy::cast_precision_loss, reason = "sample rate 16000 fits in f32")]
     let sr = sample_rate_hz as f32;
-    let mel_max = hz_to_mel(sr * 0.5);
+    let mel_max = hz_to_mel_slaney(sr * 0.5);
     #[expect(clippy::cast_precision_loss, reason = "n_mels <= 256")]
     let points: Vec<f32> = (0..=(n_mels + 1))
-        .map(|i| mel_to_hz(mel_max * (i as f32) / ((n_mels + 1) as f32)))
+        .map(|i| mel_to_hz_slaney(mel_max * (i as f32) / ((n_mels + 1) as f32)))
         .collect();
 
     #[expect(clippy::cast_precision_loss, reason = "fft_size <= 4096")]
@@ -512,11 +594,12 @@ fn build_single_mel_row(points: &[f32], m: usize, n_bins: usize, bin_hz: f32) ->
     let left = points.get(m).copied().unwrap_or(0.0);
     let center = points.get(m + 1).copied().unwrap_or(left + 1.0);
     let right = points.get(m + 2).copied().unwrap_or(center + 1.0);
+    let enorm = 2.0 / (right - left).max(1e-6); // Slaney constant-energy area normalization
     (0..n_bins)
         .map(|bin| {
             #[expect(clippy::cast_precision_loss, reason = "bin <= 2048")]
             let freq = bin as f32 * bin_hz;
-            triangular_weight(freq, left, center, right)
+            triangular_weight(freq, left, center, right) * enorm
         })
         .collect()
 }
@@ -532,12 +615,25 @@ fn triangular_weight(freq: f32, left: f32, center: f32, right: f32) -> f32 {
     }
 }
 
-fn hz_to_mel(hz: f32) -> f32 {
-    2595.0 * (1.0 + hz / 700.0).log10()
+const SLANEY_F_SP: f32 = 200.0 / 3.0;
+const SLANEY_MIN_LOG_HZ: f32 = 1000.0;
+const SLANEY_MIN_LOG_MEL: f32 = SLANEY_MIN_LOG_HZ / SLANEY_F_SP;
+const SLANEY_LOGSTEP: f32 = 0.068_751_78; // ln(6.4) / 27.0
+
+fn hz_to_mel_slaney(hz: f32) -> f32 {
+    if hz >= SLANEY_MIN_LOG_HZ {
+        SLANEY_MIN_LOG_MEL + (hz / SLANEY_MIN_LOG_HZ).ln() / SLANEY_LOGSTEP
+    } else {
+        hz / SLANEY_F_SP
+    }
 }
 
-fn mel_to_hz(mel: f32) -> f32 {
-    700.0 * (10.0_f32.powf(mel / 2595.0) - 1.0)
+fn mel_to_hz_slaney(mel: f32) -> f32 {
+    if mel >= SLANEY_MIN_LOG_MEL {
+        SLANEY_MIN_LOG_HZ * ((mel - SLANEY_MIN_LOG_MEL) * SLANEY_LOGSTEP).exp()
+    } else {
+        mel * SLANEY_F_SP
+    }
 }
 
 /// In-place iterative Cooley-Tukey radix-2 FFT (power-of-two lengths).
@@ -636,7 +732,7 @@ mod tests {
     fn log_mel_frontend_produces_expected_shape_and_finite_values() {
         let filters = build_mel_filterbank(PARAKEET_N_MELS, FFT_SIZE, VOICE_SAMPLE_RATE_HZ);
         let window = build_hann_window(WIN_LENGTH);
-        // 1600 samples (100 ms @ 16 kHz) -> (1600 - 400) / 160 + 1 = 8 frames
+        // 1600 samples (100 ms @ 16 kHz) with center=True STFT -> 1600 / 160 + 1 = 11 frames
         let samples: Vec<f32> = (0..1600)
             .map(|i| {
                 #[expect(clippy::cast_precision_loss)]
@@ -645,9 +741,22 @@ mod tests {
             })
             .collect();
         let (mel, frames) = extract_log_mel_features(&samples, &filters, &window);
-        assert_eq!(frames, 8);
+        assert_eq!(frames, 11);
         assert_eq!(mel.len(), PARAKEET_N_MELS * frames);
         assert!(mel.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn vocab_parser_respects_explicit_ids_and_bare_lines() {
+        let indexed = parse_vocab_str("beta 2\nalpha 0\n<blk> 3\n").expect("indexed");
+        assert_eq!(indexed[0], "alpha");
+        assert_eq!(indexed[2], "beta");
+        assert_eq!(indexed[3], "<blk>");
+
+        let bare = parse_vocab_str("<unk>\n\u{2581}hello\n").expect("bare");
+        assert_eq!(bare, vec!["<unk>", "\u{2581}hello"]);
+        assert!(parse_vocab_str("   \n").is_ok()); // non-empty line
+        assert!(parse_vocab_str("").is_err());
     }
 
     #[test]

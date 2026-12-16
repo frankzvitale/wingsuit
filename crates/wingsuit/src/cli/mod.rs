@@ -519,7 +519,11 @@ fn build_live_voice(
 ) -> Result<Box<dyn VoiceDirectiveSource + Send>, PortError> {
     let resolved_dir = model_dir
         .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os(WINGSUIT_MODEL_DIR_ENV).map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os(WINGSUIT_MODEL_DIR_ENV)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
         .ok_or_else(|| {
             PortError::new(
                 "voice",
@@ -529,10 +533,10 @@ fn build_live_voice(
             )
         })?;
     let paths = ParakeetModelPaths::from_dir(&resolved_dir)?;
-    let asr = ParakeetTdtOrt::from_dir(&resolved_dir)?;
-    let mic = PipeWireMicCapture::connect()?;
+    let asr = ParakeetTdtOrt::from_paths(&paths)?;
     if let Some(silero_path) = paths.silero_vad.as_deref() {
         let vad = SileroVadOrt::from_file(silero_path)?;
+        let mic = PipeWireMicCapture::connect()?;
         Ok(Box::new(LocalVoicePipeline::new(
             mic,
             vad,
@@ -541,6 +545,7 @@ fn build_live_voice(
             speech_signal,
         )))
     } else {
+        let mic = PipeWireMicCapture::connect()?;
         Ok(Box::new(LocalVoicePipeline::new(
             mic,
             RmsVad::default(),
@@ -569,9 +574,12 @@ async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
         runtime.clone(),
         cancel_rx,
     )?;
+    let raw_capture = WaylandScreenCapture::connect().await?;
+    let damage_epoch = raw_capture.damage_epoch();
     let capture = SpeculativeScreenCapture::new(
-        WaylandScreenCapture::connect().await?,
+        raw_capture,
         speech_signal,
+        damage_epoch,
         DEFAULT_SPECULATIVE_FRAME_TTL,
     );
     let overlay = if options.enable_overlay {
@@ -599,8 +607,12 @@ async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
         cancel_tx,
     )?
     .with_max_turns(options.max_turns)
-    .with_speech_onset_hook(|cap| {
-        let _ = cap.maybe_prefetch_on_speech_onset();
+    .with_speech_capture_hook(|cap, prefetch| {
+        if prefetch {
+            let _ = cap.maybe_prefetch_on_speech_onset();
+        } else {
+            cap.invalidate();
+        }
     });
     if let Some(voice) = voice_source {
         daemon = daemon.with_voice_source(voice);
@@ -828,5 +840,30 @@ mod tests {
 
         assert!(Cli::try_parse_from(["wingsuit", "run", "--guide", "--armed"]).is_err());
         assert!(Cli::try_parse_from(["wingsuit", "run", "--guide", "--dry-run"]).is_err());
+    }
+
+    #[test]
+    fn parses_voice_and_asr_model_dir_flags() {
+        let cli = Cli::try_parse_from([
+            "wingsuit",
+            "run",
+            "--voice",
+            "--asr-model-dir",
+            "/opt/models/parakeet",
+        ])
+        .expect("valid voice flags");
+        let Some(Command::Run {
+            voice,
+            asr_model_dir,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected Run subcommand");
+        };
+        assert!(voice);
+        assert_eq!(
+            asr_model_dir,
+            Some(std::path::PathBuf::from("/opt/models/parakeet"))
+        );
     }
 }
