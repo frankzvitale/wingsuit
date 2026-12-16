@@ -7,6 +7,47 @@ use wingsuit_core::{PortError, ViewportPoint, ViewportRect};
 /// Default JPEG quality balancing sharp UI text legibility and fast upload payload size.
 pub const DEFAULT_JPEG_QUALITY: u8 = 82;
 
+/// Default maximum long-edge pixels for captured desktop frames (e.g., `1920x1080 -> 1280x720`).
+///
+/// Normalized `0..=999` coordinates remain resolution-independent while shrinking GPU readback,
+/// JPEG encoding, upload bytes, and vision prefill tokens.
+pub const MAX_CAPTURE_LONG_EDGE: u32 = 1280;
+
+/// Computes aspect-preserving target dimensions clamped so `max(width, height) <= max_long_edge`.
+///
+/// Returns `(width, height)` unchanged when already within bounds or when any input is zero.
+/// Downscaled dimensions are clamped to at least 2 pixels and rounded to even values for clean
+/// GPU/JPEG chroma subsampling.
+#[must_use]
+pub fn scaled_capture_dimensions(width: u32, height: u32, max_long_edge: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || max_long_edge < 2 {
+        return (width, height);
+    }
+    let long_edge = width.max(height);
+    if long_edge <= max_long_edge {
+        return (width, height);
+    }
+
+    let target_long = max_long_edge & !1;
+    let (dst_w, dst_h) = if width >= height {
+        let scaled_h = u64::from(height)
+            .saturating_mul(u64::from(target_long))
+            .div_ceil(u64::from(width));
+        (target_long, round_even_dim(scaled_h))
+    } else {
+        let scaled_w = u64::from(width)
+            .saturating_mul(u64::from(target_long))
+            .div_ceil(u64::from(height));
+        (round_even_dim(scaled_w), target_long)
+    };
+    (dst_w.max(2), dst_h.max(2))
+}
+
+fn round_even_dim(value: u64) -> u32 {
+    let clamped = u32::try_from(value).unwrap_or(u32::MAX).max(2);
+    clamped & !1
+}
+
 /// Uncompressed 32-bit pixel layouts negotiated over PipeWire `SPA_DATA_MemFd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawPixelFormat {
@@ -187,5 +228,14 @@ mod tests {
             normalize_damage_rect(192, 108, 384, 216, 1920, 1080),
             Some(ViewportRect::new(100, 100, 300, 300).expect("valid rect"))
         );
+    }
+
+    #[test]
+    fn scales_capture_dimensions_preserving_aspect_ratio_and_small_frames() {
+        assert_eq!(scaled_capture_dimensions(1920, 1080, 1280), (1280, 720));
+        assert_eq!(scaled_capture_dimensions(3440, 1440, 1280), (1280, 536));
+        assert_eq!(scaled_capture_dimensions(1080, 1920, 1280), (720, 1280));
+        assert_eq!(scaled_capture_dimensions(1280, 720, 1280), (1280, 720));
+        assert_eq!(scaled_capture_dimensions(800, 600, 1280), (800, 600));
     }
 }

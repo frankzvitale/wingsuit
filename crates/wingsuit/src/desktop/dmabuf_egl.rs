@@ -21,7 +21,7 @@ use khronos_egl as egl;
 use tracing::debug;
 use wingsuit_core::PortError;
 
-use crate::desktop::frame_encode::RawPixelFormat;
+use crate::desktop::frame_encode::{RawPixelFormat, scaled_capture_dimensions};
 
 /// `DRM_FORMAT_MOD_INVALID` — signals implicit/driver-chosen tiling when no explicit modifier applies.
 pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
@@ -356,8 +356,16 @@ impl GlBlitPipeline {
             self.gl
                 .buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STATIC_DRAW);
 
-            self.src_tex = Some(create_nearest_texture(&self.gl, GL_TEXTURE_EXTERNAL_OES)?);
-            self.fbo_tex = Some(create_nearest_texture(&self.gl, glow::TEXTURE_2D)?);
+            self.src_tex = Some(create_filtered_texture(
+                &self.gl,
+                GL_TEXTURE_EXTERNAL_OES,
+                glow::LINEAR,
+            )?);
+            self.fbo_tex = Some(create_filtered_texture(
+                &self.gl,
+                glow::TEXTURE_2D,
+                glow::NEAREST,
+            )?);
             self.fbo =
                 Some(self.gl.create_framebuffer().map_err(|err| {
                     PortError::new("dmabuf", format!("glCreateFramebuffer: {err}"))
@@ -456,21 +464,23 @@ impl EglDmaBufImporter {
         modifiers
     }
 
-    /// Imports a PipeWire DMA-BUF into EGL, detiles it on the GPU via `GL_TEXTURE_EXTERNAL_OES`,
+    /// Imports a PipeWire DMA-BUF into EGL, detiles and optionally downscales it on the GPU via
+    /// `GL_TEXTURE_EXTERNAL_OES` (`GL_LINEAR` filtering) so `max(dst_w, dst_h) <= max_long_edge`,
     /// and reads tightly packed linear opaque `RGBA` pixels into `out_rgba`.
     ///
-    /// All file descriptors in `desc.planes` must refer to open DMA-BUF fds owned by the active
-    /// PipeWire buffer for the duration of this call.
+    /// Returns the actual `(dst_w, dst_h)` dimensions written to `out_rgba`.
     ///
     /// # Errors
     ///
     /// Returns [`PortError`] if context binding, EGL image import, FBO setup, or GL readback fails.
-    pub fn import_and_read_rgba(
+    pub fn import_and_read_rgba_scaled(
         &mut self,
         desc: &DmaBufImageDesc<'_>,
+        max_long_edge: u32,
         out_rgba: &mut Vec<u8>,
-    ) -> Result<(), PortError> {
+    ) -> Result<(u32, u32), PortError> {
         let attribs = build_dmabuf_image_attribs(desc)?;
+        let (dst_w, dst_h) = scaled_capture_dimensions(desc.width, desc.height, max_long_edge);
         self.session.make_current()?;
 
         // SAFETY: `attribs` is a valid `EGL_NONE`-terminated `EGL_LINUX_DMA_BUF_EXT` list whose
@@ -486,9 +496,23 @@ impl EglDmaBufImporter {
         }
         .map_err(|err| PortError::new("dmabuf", format!("eglCreateImage failed: {err}")))?;
 
-        let read_res = self.render_and_read_image(image, desc.width, desc.height, out_rgba);
+        let read_res = self.render_and_read_image(image, dst_w, dst_h, out_rgba);
         let _ = self.session.egl.destroy_image(self.session.display, image);
-        read_res
+        read_res.map(|()| (dst_w, dst_h))
+    }
+
+    /// Imports a PipeWire DMA-BUF at native resolution into tightly packed linear opaque `RGBA`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if context binding, EGL image import, FBO setup, or GL readback fails.
+    pub fn import_and_read_rgba(
+        &mut self,
+        desc: &DmaBufImageDesc<'_>,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<(), PortError> {
+        let _ = self.import_and_read_rgba_scaled(desc, u32::MAX, out_rgba)?;
+        Ok(())
     }
 
     fn render_and_read_image(
@@ -513,9 +537,9 @@ impl EglDmaBufImporter {
         out_rgba.resize(byte_len, 0);
 
         let gl = &self.pipeline.gl;
-        // SAFETY: `self.session.make_current()` succeeded in `import_and_read_rgba`, `image` is a
-        // live `EGLImage`, the FBO attachment is complete for `width x height`, and `out_rgba` has
-        // exact length `width * height * 4`.
+        // SAFETY: `self.session.make_current()` succeeded in `import_and_read_rgba_scaled`, `image`
+        // is a live `EGLImage`, the FBO attachment is complete for `width x height`, and `out_rgba`
+        // has exact length `width * height * 4`.
         let gl_err = unsafe {
             let _ = gl.get_error();
             gl.bind_framebuffer(glow::FRAMEBUFFER, self.pipeline.fbo);
@@ -784,26 +808,20 @@ unsafe fn create_glow_context(egl: &egl::Instance<egl::Static>) -> glow::Context
     }
 }
 
-unsafe fn create_nearest_texture(
+unsafe fn create_filtered_texture(
     gl: &glow::Context,
     target: u32,
+    filter: u32,
 ) -> Result<glow::Texture, PortError> {
     // SAFETY: Caller ensures an active GLES2 context on the current thread.
     unsafe {
         let tex = gl
             .create_texture()
             .map_err(|err| PortError::new("dmabuf", format!("glCreateTexture: {err}")))?;
+        let filter_i32 = i32::try_from(filter).unwrap_or(0x2600);
         gl.bind_texture(target, Some(tex));
-        gl.tex_parameter_i32(
-            target,
-            glow::TEXTURE_MIN_FILTER,
-            i32::try_from(glow::NEAREST).unwrap_or(0x2600),
-        );
-        gl.tex_parameter_i32(
-            target,
-            glow::TEXTURE_MAG_FILTER,
-            i32::try_from(glow::NEAREST).unwrap_or(0x2600),
-        );
+        gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, filter_i32);
+        gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, filter_i32);
         gl.tex_parameter_i32(
             target,
             glow::TEXTURE_WRAP_S,

@@ -17,6 +17,7 @@ ashpd = { version = "0.14.3", features = ["screencast"] }
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
 font8x8 = "0.3.1"
+futures-util = "0.3.34"
 glow = "0.18.0"
 jpeg-encoder = "0.7.1"
 khronos-egl = { version = "6.0.0", features = ["static"] }
@@ -29,6 +30,7 @@ serde_json = "1.0.157"
 smithay-client-toolkit = { version = "0.21.1", default-features = false }
 tiny-skia = { version = "0.12.0", default-features = false, features = ["simd", "std"] }
 tokio = { version = "1.54.2", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 wayland-client = "0.31.15"

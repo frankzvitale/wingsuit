@@ -25,9 +25,25 @@ use crate::daemon::{
 use crate::desktop::{WaylandOverlay, WaylandScreenCapture, WaylandVirtualInput};
 use crate::doctor::run_live_doctor;
 use crate::inference::{
-    DemoInference, GeminiClient, GeminiConfig, GeminiToolMode, SecretKey, ThinkingLevel,
-    default_thinking_level_for_model, gemini::DEFAULT_GEMINI_MODEL,
+    DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_LOCAL_VISION_MODEL, DEFAULT_OPENAI_COMPAT_BASE_URL,
+    DecisionConfig, DemoInference, GeminiClient, GeminiConfig, GeminiDecisionMonitor,
+    GeminiLiveClient, GeminiLiveConfig, GeminiToolMode, MonitoredInference, OpenAiCompatClient,
+    OpenAiCompatConfig, SecretKey, ThinkingLevel, default_thinking_level_for_model,
+    gemini::DEFAULT_GEMINI_MODEL,
 };
+
+/// Inference provider backend selected via `--provider`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliProvider {
+    /// Stateless Gemini `generateContent` HTTP adapter (default: ~1s Flash direct tools).
+    Gemini,
+    /// Persistent bidirectional Gemini Live WebSocket adapter (`gemini-4-live`).
+    GeminiLive,
+    /// OpenAI-compatible `/v1/chat/completions` adapter (Ollama, llama.cpp, vLLM, `OpenRouter`).
+    OpenaiCompat,
+    /// Offline scripted demo planner (zero API key or network calls).
+    Demo,
+}
 
 /// CLI thinking-level flag mapping to [`ThinkingLevel`].
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -104,7 +120,11 @@ pub enum Command {
         #[arg(long)]
         max_turns: Option<usize>,
 
-        /// Use the offline scripted demo planner (no `GEMINI_API_KEY` or network calls).
+        /// Inference backend provider (`gemini`, `gemini-live`, `openai-compat`, `demo`).
+        #[arg(long, value_enum, default_value_t = CliProvider::Gemini)]
+        provider: CliProvider,
+
+        /// Shorthand for `--provider demo` (no API key or network calls).
         #[arg(long)]
         demo: bool,
 
@@ -112,9 +132,13 @@ pub enum Command {
         #[arg(long)]
         instruction: Option<String>,
 
-        /// Gemini model identifier (default: `gemini-3-flash-preview`).
-        #[arg(long, default_value = DEFAULT_GEMINI_MODEL)]
-        model: String,
+        /// Model identifier (defaults per `--provider`: `gemini-3-flash-preview`, `gemini-4-live`, or `qwen3-vl:2b-instruct`).
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Override provider base URL (e.g., `http://127.0.0.1:11434/v1` for local Ollama/llama.cpp).
+        #[arg(long)]
+        base_url: Option<String>,
 
         /// Reasoning depth (`minimal`, `low`, `medium`, `high`, `xhigh`); defaults to fastest supported by `--model`.
         #[arg(long, value_enum)]
@@ -123,6 +147,10 @@ pub enum Command {
         /// Opt into Google's server-side `computerUse` tool instead of fast direct function declarations.
         #[arg(long)]
         computer_use: bool,
+
+        /// Enable parallel System-1 `gemini-decision-2` visual safety & prompt-injection monitoring.
+        #[arg(long)]
+        decision_monitor: bool,
 
         /// Disable the `wlr-layer-shell` overlay even when available.
         #[arg(long)]
@@ -169,16 +197,35 @@ impl InputActuator for LiveActuator {
 }
 
 #[derive(Debug)]
-enum LiveInference {
+enum BaseInference {
     Gemini(GeminiClient),
+    GeminiLive(Box<GeminiLiveClient>),
+    OpenAiCompat(OpenAiCompatClient),
     Demo(DemoInference),
+}
+
+impl InferenceBackend for BaseInference {
+    fn plan_turn(&mut self, request: &TurnRequest) -> Result<TurnResponse, PortError> {
+        match self {
+            Self::Gemini(inner) => inner.plan_turn(request),
+            Self::GeminiLive(inner) => inner.plan_turn(request),
+            Self::OpenAiCompat(inner) => inner.plan_turn(request),
+            Self::Demo(inner) => inner.plan_turn(request),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum LiveInference {
+    Direct(Box<BaseInference>),
+    Monitored(Box<MonitoredInference<BaseInference>>),
 }
 
 impl InferenceBackend for LiveInference {
     fn plan_turn(&mut self, request: &TurnRequest) -> Result<TurnResponse, PortError> {
         match self {
-            Self::Gemini(inner) => inner.plan_turn(request),
-            Self::Demo(inner) => inner.plan_turn(request),
+            Self::Direct(inner) => inner.plan_turn(request),
+            Self::Monitored(inner) => inner.plan_turn(request),
         }
     }
 }
@@ -187,8 +234,17 @@ enum PlannerChoice {
     Demo,
     Gemini {
         model: String,
+        base_url: Option<String>,
         tool_mode: GeminiToolMode,
         thinking_level: Option<ThinkingLevel>,
+    },
+    GeminiLive {
+        model: String,
+        ws_url: Option<String>,
+    },
+    OpenAiCompat {
+        model: String,
+        base_url: String,
     },
 }
 
@@ -198,6 +254,7 @@ struct RunOptions {
     takeover_profile: TakeoverProfile,
     max_turns: usize,
     planner: PlannerChoice,
+    decision_monitor: bool,
     initial_instruction: Option<String>,
     enable_overlay: bool,
 }
@@ -219,22 +276,33 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
             armed,
             takeover_profile,
             max_turns,
+            provider,
             demo,
             instruction,
             model,
+            base_url,
             thinking_level,
             computer_use,
+            decision_monitor,
             no_overlay,
         }) => {
             let arming = resolve_arming_mode(armed, guide);
             let resolved_turns = max_turns.unwrap_or(if arming.allows_actuation() { 4 } else { 1 });
-            let planner = resolve_planner(demo, model, thinking_level, computer_use);
+            let planner = resolve_planner(
+                provider,
+                demo,
+                model,
+                base_url,
+                thinking_level,
+                computer_use,
+            );
             run_live_daemon(RunOptions {
                 socket,
                 arming,
                 takeover_profile: takeover_profile.into(),
                 max_turns: resolved_turns,
                 planner,
+                decision_monitor,
                 initial_instruction: instruction,
                 enable_overlay: !no_overlay,
             })
@@ -255,26 +323,41 @@ const fn resolve_arming_mode(armed: bool, guide: bool) -> ArmingMode {
 }
 
 fn resolve_planner(
+    provider: CliProvider,
     demo: bool,
-    model: String,
+    model: Option<String>,
+    base_url: Option<String>,
     thinking_level: Option<CliThinkingLevel>,
     computer_use: bool,
 ) -> PlannerChoice {
-    if demo {
-        return PlannerChoice::Demo;
-    }
-    let resolved_thinking = thinking_level
-        .map(ThinkingLevel::from)
-        .or_else(|| default_thinking_level_for_model(&model));
-    let tool_mode = if computer_use {
-        GeminiToolMode::ComputerUse
-    } else {
-        GeminiToolMode::DirectFunctions
-    };
-    PlannerChoice::Gemini {
-        model,
-        tool_mode,
-        thinking_level: resolved_thinking,
+    let effective = if demo { CliProvider::Demo } else { provider };
+    match effective {
+        CliProvider::Demo => PlannerChoice::Demo,
+        CliProvider::Gemini => {
+            let model = model.unwrap_or_else(|| DEFAULT_GEMINI_MODEL.into());
+            let resolved_thinking = thinking_level
+                .map(ThinkingLevel::from)
+                .or_else(|| default_thinking_level_for_model(&model));
+            let tool_mode = if computer_use {
+                GeminiToolMode::ComputerUse
+            } else {
+                GeminiToolMode::DirectFunctions
+            };
+            PlannerChoice::Gemini {
+                model,
+                base_url,
+                tool_mode,
+                thinking_level: resolved_thinking,
+            }
+        }
+        CliProvider::GeminiLive => PlannerChoice::GeminiLive {
+            model: model.unwrap_or_else(|| DEFAULT_GEMINI_LIVE_MODEL.into()),
+            ws_url: base_url,
+        },
+        CliProvider::OpenaiCompat => PlannerChoice::OpenAiCompat {
+            model: model.unwrap_or_else(|| DEFAULT_LOCAL_VISION_MODEL.into()),
+            base_url: base_url.unwrap_or_else(|| DEFAULT_OPENAI_COMPAT_BASE_URL.into()),
+        },
     }
 }
 
@@ -334,39 +417,91 @@ fn format_reply(reply: &ControlReply) -> String {
     )
 }
 
-fn build_live_inference(
+fn build_base_inference(
     planner: PlannerChoice,
     runtime: tokio::runtime::Handle,
     cancel_rx: watch::Receiver<bool>,
-) -> Result<LiveInference, PortError> {
+) -> Result<BaseInference, PortError> {
     match planner {
-        PlannerChoice::Demo => Ok(LiveInference::Demo(DemoInference::new())),
+        PlannerChoice::Demo => Ok(BaseInference::Demo(DemoInference::new())),
         PlannerChoice::Gemini {
             model,
+            base_url,
             tool_mode,
             thinking_level,
         } => {
             let api_key = SecretKey::from_env_or_file("GEMINI_API_KEY", "GEMINI_API_KEY_FILE")?;
-            let client = GeminiClient::new(
-                GeminiConfig {
-                    model,
-                    tool_mode,
-                    thinking_level,
-                    ..GeminiConfig::default()
-                },
-                api_key,
-                runtime,
-            )?
-            .with_cancel(cancel_rx);
-            Ok(LiveInference::Gemini(client))
+            let mut config = GeminiConfig {
+                model,
+                tool_mode,
+                thinking_level,
+                ..GeminiConfig::default()
+            };
+            if let Some(url) = base_url {
+                config.base_url = url;
+            }
+            let client = GeminiClient::new(config, api_key, runtime)?.with_cancel(cancel_rx);
+            Ok(BaseInference::Gemini(client))
+        }
+        PlannerChoice::GeminiLive { model, ws_url } => {
+            let api_key = SecretKey::from_env_or_file("GEMINI_API_KEY", "GEMINI_API_KEY_FILE")?;
+            let mut config = GeminiLiveConfig {
+                model,
+                ..GeminiLiveConfig::default()
+            };
+            if let Some(url) = ws_url {
+                config.ws_url = url;
+            }
+            let client = GeminiLiveClient::new(config, api_key, runtime).with_cancel(cancel_rx);
+            Ok(BaseInference::GeminiLive(Box::new(client)))
+        }
+        PlannerChoice::OpenAiCompat { model, base_url } => {
+            let api_key =
+                match SecretKey::probe_env_or_file("OPENAI_API_KEY", "OPENAI_API_KEY_FILE") {
+                    crate::inference::SecretPresence::NotSet => None,
+                    _ => Some(SecretKey::from_env_or_file(
+                        "OPENAI_API_KEY",
+                        "OPENAI_API_KEY_FILE",
+                    )?),
+                };
+            let config = OpenAiCompatConfig {
+                base_url,
+                model,
+                ..OpenAiCompatConfig::default()
+            };
+            let client = OpenAiCompatClient::new(config, api_key, runtime)?.with_cancel(cancel_rx);
+            Ok(BaseInference::OpenAiCompat(client))
         }
     }
+}
+
+fn build_live_inference(
+    planner: PlannerChoice,
+    decision_monitor: bool,
+    runtime: tokio::runtime::Handle,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<LiveInference, PortError> {
+    let base = build_base_inference(planner, runtime.clone(), cancel_rx.clone())?;
+    if !decision_monitor {
+        return Ok(LiveInference::Direct(Box::new(base)));
+    }
+    let api_key = SecretKey::from_env_or_file("GEMINI_API_KEY", "GEMINI_API_KEY_FILE")?;
+    let monitor = GeminiDecisionMonitor::new(DecisionConfig::default(), api_key, runtime)?
+        .with_cancel(cancel_rx);
+    Ok(LiveInference::Monitored(Box::new(MonitoredInference::new(
+        base, monitor,
+    ))))
 }
 
 async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
     let runtime = tokio::runtime::Handle::current();
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    let inference = build_live_inference(options.planner, runtime.clone(), cancel_rx)?;
+    let inference = build_live_inference(
+        options.planner,
+        options.decision_monitor,
+        runtime.clone(),
+        cancel_rx,
+    )?;
     let capture = WaylandScreenCapture::connect().await?;
     let overlay = if options.enable_overlay {
         WaylandOverlay::connect_or_noop()
@@ -474,8 +609,8 @@ mod tests {
     use clap::Parser as _;
 
     use super::{
-        Cli, CliTakeoverProfile, CliThinkingLevel, Command, PlannerChoice, resolve_arming_mode,
-        resolve_planner,
+        Cli, CliProvider, CliTakeoverProfile, CliThinkingLevel, Command, PlannerChoice,
+        resolve_arming_mode, resolve_planner,
     };
     use crate::inference::{GeminiToolMode, ThinkingLevel};
     use wingsuit_core::{ArmingMode, TakeoverProfile};
@@ -490,27 +625,40 @@ mod tests {
             "--thinking-level",
             "xhigh",
             "--computer-use",
+            "--decision-monitor",
         ])
         .expect("valid CLI flags");
 
         let Some(Command::Run {
+            provider,
             demo,
             model,
+            base_url,
             thinking_level,
             computer_use,
+            decision_monitor,
             ..
         }) = cli.command
         else {
             panic!("expected Run subcommand");
         };
         assert!(!demo);
+        assert!(decision_monitor);
         assert!(matches!(thinking_level, Some(CliThinkingLevel::Xhigh)));
 
         let PlannerChoice::Gemini {
             model,
             tool_mode,
             thinking_level,
-        } = resolve_planner(demo, model, thinking_level, computer_use)
+            ..
+        } = resolve_planner(
+            provider,
+            demo,
+            model,
+            base_url,
+            thinking_level,
+            computer_use,
+        )
         else {
             panic!("expected Gemini planner");
         };
@@ -520,21 +668,50 @@ mod tests {
     }
 
     #[test]
-    fn resolves_default_thinking_level_from_model_and_honors_demo_flag() {
+    fn resolves_default_thinking_level_from_model_and_provider_choices() {
         let PlannerChoice::Gemini {
             tool_mode,
             thinking_level,
             ..
-        } = resolve_planner(false, "gemini-4-hydrogen".into(), None, false)
+        } = resolve_planner(
+            CliProvider::Gemini,
+            false,
+            Some("gemini-4-hydrogen".into()),
+            None,
+            None,
+            false,
+        )
         else {
             panic!("expected Gemini planner");
         };
         assert_eq!(tool_mode, GeminiToolMode::DirectFunctions);
         assert_eq!(thinking_level, Some(ThinkingLevel::Low));
 
+        let PlannerChoice::OpenAiCompat { model, base_url } = resolve_planner(
+            CliProvider::OpenaiCompat,
+            false,
+            None,
+            Some("http://127.0.0.1:8080/v1".into()),
+            None,
+            false,
+        ) else {
+            panic!("expected OpenAiCompat planner");
+        };
+        assert_eq!(model, "qwen3-vl:2b-instruct");
+        assert_eq!(base_url, "http://127.0.0.1:8080/v1");
+
+        let PlannerChoice::GeminiLive { model, .. } =
+            resolve_planner(CliProvider::GeminiLive, false, None, None, None, false)
+        else {
+            panic!("expected GeminiLive planner");
+        };
+        assert_eq!(model, "gemini-4-live");
+
         let PlannerChoice::Demo = resolve_planner(
+            CliProvider::Gemini,
             true,
-            "gemini-4-hydrogen".into(),
+            Some("gemini-4-hydrogen".into()),
+            None,
             Some(CliThinkingLevel::High),
             true,
         ) else {
