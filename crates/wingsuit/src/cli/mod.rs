@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tokio::sync::{oneshot, watch};
 use wingsuit_core::{
     ArmingMode, DesktopAction, InferenceBackend, InputActuator, PortError, SafetyGate, Session,
-    TurnRequest, TurnResponse,
+    TakeoverProfile, TurnRequest, TurnResponse,
 };
 
 use crate::cuda_compiled;
@@ -63,18 +63,46 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
+/// CLI takeover sensitivity profile mapping to [`TakeoverProfile`].
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliTakeoverProfile {
+    Standard,
+    Assistive,
+}
+
+impl From<CliTakeoverProfile> for TakeoverProfile {
+    fn from(value: CliTakeoverProfile) -> Self {
+        match value {
+            CliTakeoverProfile::Standard => Self::Standard,
+            CliTakeoverProfile::Assistive => Self::Assistive,
+        }
+    }
+}
+
 /// Supported CLI subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Start the Wayland capture, overlay, Gemini inference, and control-socket daemon.
     Run {
         /// Preview intended actions on the overlay without dispatching OS input (default).
-        #[arg(long, conflicts_with = "armed")]
+        #[arg(long, conflicts_with_all = ["armed", "guide"])]
         dry_run: bool,
 
+        /// Explain and annotate on the overlay while hard-refusing all OS actuation.
+        #[arg(long, conflicts_with_all = ["dry_run", "armed"])]
+        guide: bool,
+
         /// Arm live virtual pointer/keyboard actuation (explicit opt-in).
-        #[arg(long, conflicts_with = "dry_run")]
+        #[arg(long, conflicts_with_all = ["dry_run", "guide"])]
         armed: bool,
+
+        /// Pointer-drift sensitivity profile (`standard` for mouse/touchpad, `assistive` for trackpoint/gamepad).
+        #[arg(long, value_enum, default_value_t = CliTakeoverProfile::Standard)]
+        takeover_profile: CliTakeoverProfile,
+
+        /// Maximum observe->act turns per instruction (defaults to 4 in `--armed`, 1 in dry-run/guide).
+        #[arg(long)]
+        max_turns: Option<usize>,
 
         /// Use the offline scripted demo planner (no `GEMINI_API_KEY` or network calls).
         #[arg(long)]
@@ -167,6 +195,8 @@ enum PlannerChoice {
 struct RunOptions {
     socket: PathBuf,
     arming: ArmingMode,
+    takeover_profile: TakeoverProfile,
+    max_turns: usize,
     planner: PlannerChoice,
     initial_instruction: Option<String>,
     enable_overlay: bool,
@@ -185,7 +215,10 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
         Some(Command::Doctor) => run_doctor_command(&socket).await,
         Some(Command::Run {
             dry_run: _,
+            guide,
             armed,
+            takeover_profile,
+            max_turns,
             demo,
             instruction,
             model,
@@ -193,15 +226,14 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
             computer_use,
             no_overlay,
         }) => {
-            let arming = if armed {
-                ArmingMode::Armed
-            } else {
-                ArmingMode::DryRun
-            };
+            let arming = resolve_arming_mode(armed, guide);
+            let resolved_turns = max_turns.unwrap_or(if arming.allows_actuation() { 4 } else { 1 });
             let planner = resolve_planner(demo, model, thinking_level, computer_use);
             run_live_daemon(RunOptions {
                 socket,
                 arming,
+                takeover_profile: takeover_profile.into(),
+                max_turns: resolved_turns,
                 planner,
                 initial_instruction: instruction,
                 enable_overlay: !no_overlay,
@@ -209,6 +241,16 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
             .await
         }
         Some(cmd) => send_and_format(&socket, &into_control_request(cmd)).await,
+    }
+}
+
+const fn resolve_arming_mode(armed: bool, guide: bool) -> ArmingMode {
+    if armed {
+        ArmingMode::Armed
+    } else if guide {
+        ArmingMode::Guide
+    } else {
+        ArmingMode::DryRun
     }
 }
 
@@ -333,10 +375,14 @@ async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
     };
     let actuator = match options.arming {
         ArmingMode::Armed => LiveActuator::Armed(WaylandVirtualInput::connect(runtime)?),
-        ArmingMode::DryRun => LiveActuator::DryRun(DryRunNoopActuator),
+        ArmingMode::DryRun | ArmingMode::Guide => LiveActuator::DryRun(DryRunNoopActuator),
     };
 
-    let session = Session::new(options.arming, SafetyGate::conservative());
+    let session = Session::with_takeover_profile(
+        options.arming,
+        SafetyGate::conservative(),
+        options.takeover_profile,
+    );
     let mut daemon = DaemonServer::bind_with_cancel(
         options.socket,
         session,
@@ -345,7 +391,8 @@ async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
         actuator,
         overlay,
         cancel_tx,
-    )?;
+    )?
+    .with_max_turns(options.max_turns);
     drive_daemon_interactive(&mut daemon, options.initial_instruction).await
 }
 
@@ -426,8 +473,12 @@ fn emit_control_result(result: Result<ControlReply, PortError>) {
 mod tests {
     use clap::Parser as _;
 
-    use super::{Cli, CliThinkingLevel, Command, PlannerChoice, resolve_planner};
+    use super::{
+        Cli, CliTakeoverProfile, CliThinkingLevel, Command, PlannerChoice, resolve_arming_mode,
+        resolve_planner,
+    };
     use crate::inference::{GeminiToolMode, ThinkingLevel};
+    use wingsuit_core::{ArmingMode, TakeoverProfile};
 
     #[test]
     fn parses_model_thinking_level_and_computer_use_flags() {
@@ -489,5 +540,39 @@ mod tests {
         ) else {
             panic!("expected Demo planner");
         };
+    }
+
+    #[test]
+    fn parses_guide_takeover_profile_and_max_turns_flags() {
+        let cli = Cli::try_parse_from([
+            "wingsuit",
+            "run",
+            "--guide",
+            "--takeover-profile",
+            "assistive",
+            "--max-turns",
+            "3",
+        ])
+        .expect("valid guide flags");
+        let Some(Command::Run {
+            guide,
+            armed,
+            takeover_profile,
+            max_turns,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected Run subcommand");
+        };
+        assert_eq!(resolve_arming_mode(armed, guide), ArmingMode::Guide);
+        assert_eq!(
+            TakeoverProfile::from(takeover_profile),
+            TakeoverProfile::Assistive
+        );
+        assert_eq!(max_turns, Some(3));
+        assert!(matches!(takeover_profile, CliTakeoverProfile::Assistive));
+
+        assert!(Cli::try_parse_from(["wingsuit", "run", "--guide", "--armed"]).is_err());
+        assert!(Cli::try_parse_from(["wingsuit", "run", "--guide", "--dry-run"]).is_err());
     }
 }

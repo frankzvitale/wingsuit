@@ -2,14 +2,23 @@
 
 use crate::action::{DesktopAction, ProposedStep};
 
-/// Controls whether Wingsuit previews actions on the overlay or dispatches real OS input.
+/// Controls whether Wingsuit previews actions, guides visually only, or dispatches real OS input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ArmingMode {
     /// Renders intended actions as overlay annotations without calling the OS actuator.
     #[default]
     DryRun,
+    /// Explain-and-annotate-only mode that renders visual guidance and hard-refuses all OS input.
+    Guide,
     /// Dispatches allowed and user-confirmed actions to the OS actuator.
     Armed,
+}
+
+impl ArmingMode {
+    /// Returns `true` only when real OS input actuation is permitted.
+    pub const fn allows_actuation(self) -> bool {
+        matches!(self, Self::Armed)
+    }
 }
 
 /// Safety classification emitted alongside a proposed step by an upstream model provider.
