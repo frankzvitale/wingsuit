@@ -251,3 +251,97 @@ fn mcp_abort_pauses_until_resume_and_annotate_renders_and_clears() {
     assert!(h.rendered.lock().map_or(0, |g| g.len()) >= 1);
     assert!(h.clears.lock().map_or(0, |g| *g) >= 1);
 }
+
+#[test]
+fn mcp_disables_local_command_hijack_and_preserves_takeover_across_confirm_deny() {
+    let abort_signal = Arc::new(Mutex::new(None));
+    let mut h = McpHarness::new(ArmingMode::Armed);
+    h.server = h.server.with_abort_signal(Arc::clone(&abort_signal));
+
+    // LocalCommandParser keyword ("close tab") must NOT hijack structured click_at or bypass SafetyGate.
+    let gated = h.call_tool(
+        30,
+        "propose_action",
+        &json!({
+            "action": "click_at",
+            "x": 500,
+            "y": 500,
+            "intent": "close tab",
+            "safety_decision": {"decision": "require_confirmation", "explanation": "Confirm close"}
+        }),
+    );
+    assert_eq!(
+        (
+            parse_text_payload(&gated)["outcome"]["kind"].as_str(),
+            h.action_count()
+        ),
+        (Some("awaiting_confirmation"), 0)
+    );
+
+    // Out-of-band kill switch (Super+Escape -> wingsuit abort) pauses session immediately,
+    // and neither `confirm` nor `deny` may silently unpause Takeover!
+    if let Ok(mut guard) = abort_signal.lock() {
+        *guard = Some("Super+Escape".into());
+    }
+    let after_confirm = h.call_tool(31, "confirm", &json!({}));
+    let after_deny = h.call_tool(32, "deny", &json!({}));
+    let status = h.call_tool(33, "session_status", &json!({}));
+    assert_eq!(
+        (
+            parse_text_payload(&after_confirm)["outcome"]["kind"].as_str(),
+            parse_text_payload(&after_deny)["outcome"]["kind"].as_str(),
+            parse_text_payload(&status)["phase"].as_str(),
+            h.action_count()
+        ),
+        (
+            Some("paused_by_takeover"),
+            Some("paused_by_takeover"),
+            Some("paused_by_takeover"),
+            0
+        )
+    );
+}
+
+#[test]
+fn mcp_guide_mode_question_prompt_and_jsonrpc_error_codes() {
+    let mut h = McpHarness::new(ArmingMode::Guide);
+
+    let guided = h.call_tool(
+        40,
+        "propose_action",
+        &json!({"action": "click_at", "x": 300, "y": 400, "intent": "Point at Save"}),
+    );
+    assert_eq!(
+        (
+            parse_text_payload(&guided)["outcome"]["kind"].as_str(),
+            h.action_count()
+        ),
+        (Some("guided"), 0)
+    );
+
+    let prompt = h.call_tool(
+        41,
+        "annotate_screen",
+        &json!({"kind": "question_prompt", "question": "Proceed with deploy?"}),
+    );
+    assert_eq!(parse_text_payload(&prompt)["rendered"], json!(1));
+
+    let error_cases = [
+        ("{not json", -32700),
+        (r#"{"jsonrpc":"2.0","id":1}"#, -32600),
+        (r#"{"jsonrpc":"1.0","method":"ping"}"#, -32600),
+        (r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#, -32600),
+        (
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"observe_screen","arguments":"bad"}}"#,
+            -32602,
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"no_such_tool"}}"#,
+            -32602,
+        ),
+    ];
+    for (line, expected_code) in error_cases {
+        let reply = h.server.handle_line(line).expect("error reply");
+        assert_eq!(reply["error"]["code"], json!(expected_code));
+    }
+}

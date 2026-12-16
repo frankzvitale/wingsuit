@@ -61,16 +61,16 @@ impl OutputTransform {
         )
     }
 
-    /// Parses a Wayland / Niri transform name (e.g. `"Normal"`, `"90"`, `"270"`, `"Flipped90"`).
+    /// Parses a Wayland / Niri transform name (e.g. `"Normal"`, `"90"`, `"_90"`, `"270"`, `"Flipped90"`).
     pub fn parse_label(label: &str) -> Self {
         match label.trim().to_ascii_lowercase().as_str() {
-            "90" | "rotate90" | "rotated90" => Self::Rotate90,
-            "180" | "rotate180" | "rotated180" => Self::Rotate180,
-            "270" | "rotate270" | "rotated270" => Self::Rotate270,
+            "90" | "_90" | "rotate90" | "rotated90" => Self::Rotate90,
+            "180" | "_180" | "rotate180" | "rotated180" => Self::Rotate180,
+            "270" | "_270" | "rotate270" | "rotated270" => Self::Rotate270,
             "flipped" => Self::Flipped,
-            "flipped90" | "flipped-90" => Self::Flipped90,
-            "flipped180" | "flipped-180" => Self::Flipped180,
-            "flipped270" | "flipped-270" => Self::Flipped270,
+            "flipped90" | "flipped-90" | "flipped_90" => Self::Flipped90,
+            "flipped180" | "flipped-180" | "flipped_180" => Self::Flipped180,
+            "flipped270" | "flipped-270" | "flipped_270" => Self::Flipped270,
             _ => Self::Normal,
         }
     }

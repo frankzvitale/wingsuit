@@ -313,13 +313,21 @@ pub fn route_instruction_to_monitor(
 }
 
 fn match_explicit_output(outputs: &[MonitorGeometry], lowered: &str) -> Option<MonitorTarget> {
-    outputs.iter().find_map(|out| {
+    let mut ordered: Vec<&MonitorGeometry> = outputs.iter().collect();
+    ordered.sort_by_key(|a| std::cmp::Reverse(a.id.as_str().len()));
+    ordered.into_iter().find_map(|out| {
         let needle = out.id.as_str().to_ascii_lowercase();
-        lowered.contains(&needle).then(|| MonitorTarget {
+        contains_connector_token(lowered, &needle).then(|| MonitorTarget {
             output: out.id.clone(),
             reason: "explicit output name".into(),
         })
     })
+}
+
+fn contains_connector_token(haystack: &str, needle: &str) -> bool {
+    haystack
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .any(|token| token == needle)
 }
 
 fn match_directional_output(outputs: &[MonitorGeometry], lowered: &str) -> Option<MonitorTarget> {
@@ -353,49 +361,106 @@ fn match_directional_output(outputs: &[MonitorGeometry], lowered: &str) -> Optio
     })
 }
 
+const TITLE_STOPWORDS: &[&str] = &[
+    "back",
+    "click",
+    "close",
+    "copy",
+    "down",
+    "focus",
+    "highlight",
+    "left",
+    "monitor",
+    "open",
+    "paste",
+    "press",
+    "right",
+    "screen",
+    "scroll",
+    "settings",
+    "switch",
+    "type",
+    "window",
+];
+
 fn match_window_output(snapshot: &NiriSnapshot, lowered: &str) -> Option<MonitorTarget> {
-    let ws_output: HashMap<u64, &OutputId> = snapshot
+    let ws_map: HashMap<u64, (&OutputId, bool)> = snapshot
         .workspaces
         .iter()
-        .filter_map(|ws| ws.output.as_ref().map(|out| (ws.id, out)))
+        .filter_map(|ws| ws.output.as_ref().map(|out| (ws.id, (out, ws.is_active))))
         .collect();
 
-    for win in &snapshot.windows {
-        let Some(output) = win.workspace_id.and_then(|id| ws_output.get(&id)).copied() else {
+    if let Some(target) = find_window_match(&snapshot.windows, &ws_map, |win| {
+        window_matches_app_id(win, lowered)
+    }) {
+        return Some(target);
+    }
+    find_window_match(&snapshot.windows, &ws_map, |win| {
+        window_matches_title(win, lowered)
+    })
+}
+
+fn find_window_match(
+    windows: &[NiriWindow],
+    ws_map: &HashMap<u64, (&OutputId, bool)>,
+    predicate: impl Fn(&NiriWindow) -> bool,
+) -> Option<MonitorTarget> {
+    let mut fallback: Option<OutputId> = None;
+    for win in windows {
+        let Some(&(output, is_active)) = win.workspace_id.and_then(|id| ws_map.get(&id)) else {
             continue;
         };
-        if window_matches_instruction(win, lowered) {
+        if !predicate(win) {
+            continue;
+        }
+        if is_active {
             return Some(MonitorTarget {
                 output: output.clone(),
                 reason: "matched open window".into(),
             });
         }
+        if fallback.is_none() {
+            fallback = Some(output.clone());
+        }
     }
-    None
+    fallback.map(|output| MonitorTarget {
+        output,
+        reason: "matched open window".into(),
+    })
 }
 
-fn window_matches_instruction(win: &NiriWindow, lowered: &str) -> bool {
-    if let Some(app_id) = &win.app_id {
-        let short = app_id
-            .rsplit('.')
-            .next()
-            .unwrap_or(app_id)
-            .to_ascii_lowercase();
-        if short.len() >= 3 && contains_word(lowered, &short) {
-            return true;
-        }
+fn window_matches_app_id(win: &NiriWindow, lowered: &str) -> bool {
+    let Some(app_id) = &win.app_id else {
+        return false;
+    };
+    let short = app_id
+        .rsplit('.')
+        .next()
+        .unwrap_or(app_id)
+        .to_ascii_lowercase();
+    if short.len() >= 3 && contains_connector_token(lowered, &short) {
+        return true;
     }
-    if let Some(title) = &win.title {
-        for word in title
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|w| w.len() >= 4)
-        {
-            if contains_word(lowered, &word.to_ascii_lowercase()) {
-                return true;
-            }
-        }
-    }
-    false
+    short
+        .split(['-', '_'])
+        .filter(|part| part.len() >= 4 && !is_generic_app_part(part))
+        .any(|part| contains_word(lowered, part))
+}
+
+fn is_generic_app_part(part: &str) -> bool {
+    matches!(part, "browser" | "client" | "desktop" | "editor" | "viewer")
+}
+
+fn window_matches_title(win: &NiriWindow, lowered: &str) -> bool {
+    let Some(title) = &win.title else {
+        return false;
+    };
+    title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 4)
+        .map(str::to_ascii_lowercase)
+        .filter(|w| !TITLE_STOPWORDS.contains(&w.as_str()))
+        .any(|word| contains_word(lowered, &word))
 }
 
 fn contains_word(haystack: &str, needle: &str) -> bool {
@@ -510,6 +575,60 @@ mod tests {
                 .output
                 .as_str(),
             "DP-2"
+        );
+    }
+
+    #[test]
+    fn explicit_output_respects_boundaries_and_hyphenated_app_id_beats_title_stopwords() {
+        let mut snap = sample_snapshot();
+        snap.outputs.push(MonitorGeometry {
+            id: OutputId::new("eDP-1").expect("id"),
+            logical_x: 6072,
+            logical_y: 0,
+            logical_width: 1920,
+            logical_height: 1080,
+            physical_width: 1920,
+            physical_height: 1080,
+            scale_milli: 1000,
+            transform: OutputTransform::Normal,
+        });
+        snap.workspaces.push(NiriWorkspace {
+            id: 4,
+            output: OutputId::new("eDP-1"),
+            is_active: true,
+            is_focused: false,
+        });
+        snap.windows.insert(
+            0,
+            NiriWindow {
+                id: 99,
+                title: Some("Scroll down settings guide".into()),
+                app_id: Some("docs-viewer".into()),
+                workspace_id: Some(1),
+                is_focused: false,
+            },
+        );
+        snap.windows.push(NiriWindow {
+            id: 100,
+            title: Some("Inbox".into()),
+            app_id: Some("google-chrome".into()),
+            workspace_id: Some(4),
+            is_focused: false,
+        });
+
+        assert_eq!(
+            route_instruction_to_monitor(&snap, "highlight eDP-1")
+                .expect("edp-1")
+                .output
+                .as_str(),
+            "eDP-1"
+        );
+        assert_eq!(
+            route_instruction_to_monitor(&snap, "scroll down in chrome")
+                .expect("chrome")
+                .output
+                .as_str(),
+            "eDP-1"
         );
     }
 

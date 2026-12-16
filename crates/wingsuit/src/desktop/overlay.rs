@@ -170,11 +170,14 @@ impl ActiveLayerOverlay {
 
         let matched_output = find_named_output(&state.output_state, target_output);
         if let Some(target) = target_output {
-            debug!(
-                target,
-                matched = matched_output.is_some(),
-                "resolved target wl_output for layer-shell overlay"
-            );
+            if matched_output.is_some() {
+                debug!(target, "pinned wlr-layer-shell overlay to wl_output");
+            } else {
+                warn!(
+                    target,
+                    "target wl_output not found for wlr-layer-shell overlay; falling back to compositor default"
+                );
+            }
         }
 
         let surface = compositor.create_surface(&qh);

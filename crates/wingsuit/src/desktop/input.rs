@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use rustix::fs::{MemfdFlags, memfd_create};
 use rustix::io::write as rustix_write;
 use tokio::runtime::Handle;
-use tracing::{debug, instrument};
+use tracing::{debug, instrument, warn};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy as _, QueueHandle,
     globals::{GlobalListContents, registry_queue_init},
@@ -128,6 +128,14 @@ impl WaylandVirtualInput {
             );
             pointer_mgr.create_virtual_pointer_with_output(Some(&seat), matched_output, &qh, ())
         } else {
+            if let Some(target) = target_output {
+                warn!(
+                    target,
+                    manager_version = pointer_mgr.version(),
+                    matched = matched_output.is_some(),
+                    "unable to pin zwlr_virtual_pointer_v1 to target wl_output; falling back to global pointer"
+                );
+            }
             pointer_mgr.create_virtual_pointer(Some(&seat), &qh, ())
         };
         let keyboard = keyboard_mgr.create_virtual_keyboard(&seat, &qh, ());
