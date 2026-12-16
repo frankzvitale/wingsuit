@@ -21,8 +21,8 @@ use wingsuit::inference::openai_compat::{
     OpenAiCompatClient, OpenAiCompatConfig, build_openai_chat_request_body,
 };
 use wingsuit_core::{
-    Annotation, DesktopAction, Frame, InferenceBackend, MouseButton, PortError, ProposedStep,
-    ProviderSafetyHint, TurnRequest, TurnResponse, ViewportPoint, ViewportRect,
+    Annotation, DesktopAction, Frame, InferenceBackend, MouseButton, OutputId, PortError,
+    ProposedStep, ProviderSafetyHint, TurnRequest, TurnResponse, ViewportPoint, ViewportRect,
 };
 
 fn sample_frame() -> Frame {
@@ -384,6 +384,46 @@ async fn decision_monitor_checks_goal_completion_and_redacts_boundary_secrets() 
     let rendered = err.to_string();
     assert!(!rendered.contains("test-decision-dummy"));
     assert!(!rendered.contains("00000"));
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn decision_monitor_selects_target_monitor_from_labeled_thumbnails() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buf = [0_u8; 8192];
+        let _ = stream.read(&mut buf).await;
+        let body = r#"{"answers":{"target_monitor":{"type":"choice","choice":"HDMI-A-1"}}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+
+    let monitor = GeminiDecisionMonitor::new(
+        DecisionConfig {
+            base_url: format!("http://{addr}/v1beta"),
+            ..DecisionConfig::default()
+        },
+        SecretKey::new("test-key").expect("valid key"),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("build decision monitor");
+
+    let candidates = vec![
+        (OutputId::new("DP-1").expect("id"), sample_frame()),
+        (OutputId::new("HDMI-A-1").expect("id"), sample_frame()),
+    ];
+    let target = monitor
+        .select_monitor_async(&candidates, "reply to the Slack thread")
+        .await
+        .expect("select monitor");
+    assert_eq!(target.output.as_str(), "HDMI-A-1");
     let _ = server.await;
 }
 

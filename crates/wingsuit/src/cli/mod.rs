@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tokio::sync::{oneshot, watch};
 use wingsuit_core::{
     ArmingMode, DesktopAction, InferenceBackend, InputActuator, PortError, SafetyGate, Session,
-    TakeoverProfile, TurnRequest, TurnResponse,
+    TakeoverProfile, TurnRequest, TurnResponse, correlate_stream_output,
 };
 
 use crate::cuda_compiled;
@@ -23,7 +23,10 @@ use crate::daemon::{
     ControlReply, ControlRequest, DaemonServer, DryRunNoopActuator, default_socket_path,
     send_control_request,
 };
-use crate::desktop::{WaylandOverlay, WaylandScreenCapture, WaylandVirtualInput};
+use crate::desktop::{
+    StreamGeometry, WaylandOverlay, WaylandScreenCapture, WaylandVirtualInput, niri_socket_path,
+    query_niri_snapshot,
+};
 use crate::doctor::run_live_doctor;
 use crate::inference::{
     DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_LOCAL_VISION_MODEL, DEFAULT_OPENAI_COMPAT_BASE_URL,
@@ -32,6 +35,7 @@ use crate::inference::{
     OpenAiCompatConfig, SecretKey, ThinkingLevel, default_thinking_level_for_model,
     gemini::DEFAULT_GEMINI_MODEL,
 };
+use crate::mcp::McpServer;
 use crate::voice::{
     DEFAULT_SPECULATIVE_FRAME_TTL, LocalVoicePipeline, ParakeetModelPaths, ParakeetTdtOrt,
     PipeWireMicCapture, RmsVad, SileroVadOrt, SpeculativeScreenCapture, SpeechSignal, VadConfig,
@@ -166,6 +170,36 @@ pub enum Command {
         #[arg(long)]
         asr_model_dir: Option<PathBuf>,
 
+        /// Pin overlay and virtual pointer to a specific Wayland output (e.g., `DP-1`); auto-correlated via Niri IPC when omitted.
+        #[arg(long)]
+        output: Option<String>,
+
+        /// Disable the `wlr-layer-shell` overlay even when available.
+        #[arg(long)]
+        no_overlay: bool,
+    },
+    /// Run a `stdio` JSON-RPC 2.0 MCP server exposing desktop observation, overlay, and safety-gated actions.
+    Mcp {
+        /// Preview intended actions without dispatching OS input (default).
+        #[arg(long, conflicts_with_all = ["armed", "guide"])]
+        dry_run: bool,
+
+        /// Render annotations while hard-refusing all OS actuation.
+        #[arg(long, conflicts_with_all = ["dry_run", "armed"])]
+        guide: bool,
+
+        /// Arm live virtual pointer/keyboard actuation for MCP tool calls (explicit opt-in).
+        #[arg(long, conflicts_with_all = ["dry_run", "guide"])]
+        armed: bool,
+
+        /// Pointer-drift sensitivity profile (`standard` or `assistive`).
+        #[arg(long, value_enum, default_value_t = CliTakeoverProfile::Standard)]
+        takeover_profile: CliTakeoverProfile,
+
+        /// Pin overlay and virtual pointer to a specific Wayland output (e.g., `DP-1`).
+        #[arg(long)]
+        output: Option<String>,
+
         /// Disable the `wlr-layer-shell` overlay even when available.
         #[arg(long)]
         no_overlay: bool,
@@ -271,6 +305,7 @@ struct RunOptions {
     decision_monitor: bool,
     voice: bool,
     asr_model_dir: Option<PathBuf>,
+    output: Option<String>,
     initial_instruction: Option<String>,
     enable_overlay: bool,
 }
@@ -302,6 +337,7 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
             decision_monitor,
             voice,
             asr_model_dir,
+            output,
             no_overlay,
         }) => {
             let arming = resolve_arming_mode(armed, guide);
@@ -323,9 +359,26 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
                 decision_monitor,
                 voice,
                 asr_model_dir,
+                output,
                 initial_instruction: instruction,
                 enable_overlay: !no_overlay,
             })
+            .await
+        }
+        Some(Command::Mcp {
+            dry_run: _,
+            guide,
+            armed,
+            takeover_profile,
+            output,
+            no_overlay,
+        }) => {
+            run_mcp_server(
+                resolve_arming_mode(armed, guide),
+                takeover_profile.into(),
+                output,
+                !no_overlay,
+            )
             .await
         }
         Some(cmd) => send_and_format(&socket, &into_control_request(cmd)).await,
@@ -401,9 +454,11 @@ fn into_control_request(cmd: Command) -> ControlRequest {
         Command::Deny => ControlRequest::Deny,
         Command::Resume => ControlRequest::Resume,
         Command::Instruct { instruction } => ControlRequest::Instruct { instruction },
-        Command::Doctor | Command::Status | Command::Version | Command::Run { .. } => {
-            ControlRequest::Status
-        }
+        Command::Doctor
+        | Command::Status
+        | Command::Version
+        | Command::Run { .. }
+        | Command::Mcp { .. } => ControlRequest::Status,
     }
 }
 
@@ -556,6 +611,69 @@ fn build_live_voice(
     }
 }
 
+fn resolve_target_output(
+    explicit: Option<&str>,
+    stream_geometry: StreamGeometry,
+) -> Option<String> {
+    if let Some(name) = explicit.filter(|s| !s.trim().is_empty()) {
+        return Some(name.trim().to_owned());
+    }
+    let socket = niri_socket_path()?;
+    let snapshot = query_niri_snapshot(&socket).ok()?;
+    correlate_stream_output(
+        &snapshot.outputs,
+        stream_geometry.position,
+        stream_geometry.size,
+    )
+    .map(|geom| geom.id.as_str().to_owned())
+    .or_else(|| snapshot.focused_output.map(|id| id.as_str().to_owned()))
+}
+
+fn connect_overlay(enable_overlay: bool, target_output: Option<&str>) -> WaylandOverlay {
+    if enable_overlay {
+        WaylandOverlay::connect_for_output_or_noop(target_output)
+    } else {
+        WaylandOverlay::noop()
+    }
+}
+
+fn connect_actuator(
+    arming: ArmingMode,
+    runtime: tokio::runtime::Handle,
+    target_output: Option<&str>,
+) -> Result<LiveActuator, PortError> {
+    match arming {
+        ArmingMode::Armed => Ok(LiveActuator::Armed(
+            WaylandVirtualInput::connect_for_output(runtime, target_output)?,
+        )),
+        ArmingMode::DryRun | ArmingMode::Guide => Ok(LiveActuator::DryRun(DryRunNoopActuator)),
+    }
+}
+
+async fn run_mcp_server(
+    arming: ArmingMode,
+    takeover_profile: TakeoverProfile,
+    output: Option<String>,
+    enable_overlay: bool,
+) -> Result<String, PortError> {
+    let runtime = tokio::runtime::Handle::current();
+    let capture = WaylandScreenCapture::connect().await?;
+    let target_output = resolve_target_output(output.as_deref(), capture.stream_geometry());
+    let overlay = connect_overlay(enable_overlay, target_output.as_deref());
+    let actuator = connect_actuator(arming, runtime, target_output.as_deref())?;
+    let session =
+        Session::with_takeover_profile(arming, SafetyGate::conservative(), takeover_profile);
+    let mut server = McpServer::new(session, capture, actuator, overlay);
+    tokio::task::spawn_blocking(move || {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        server.serve_stdio(stdin.lock(), stdout.lock())
+    })
+    .await
+    .map_err(|err| PortError::new("mcp", format!("MCP server thread failed: {err}")))??;
+    Ok(String::new())
+}
+
 async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
     let runtime = tokio::runtime::Handle::current();
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -575,6 +693,8 @@ async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
         cancel_rx,
     )?;
     let raw_capture = WaylandScreenCapture::connect().await?;
+    let target_output =
+        resolve_target_output(options.output.as_deref(), raw_capture.stream_geometry());
     let damage_epoch = raw_capture.damage_epoch();
     let capture = SpeculativeScreenCapture::new(
         raw_capture,
@@ -582,15 +702,8 @@ async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
         damage_epoch,
         DEFAULT_SPECULATIVE_FRAME_TTL,
     );
-    let overlay = if options.enable_overlay {
-        WaylandOverlay::connect_or_noop()
-    } else {
-        WaylandOverlay::noop()
-    };
-    let actuator = match options.arming {
-        ArmingMode::Armed => LiveActuator::Armed(WaylandVirtualInput::connect(runtime)?),
-        ArmingMode::DryRun | ArmingMode::Guide => LiveActuator::DryRun(DryRunNoopActuator),
-    };
+    let overlay = connect_overlay(options.enable_overlay, target_output.as_deref());
+    let actuator = connect_actuator(options.arming, runtime, target_output.as_deref())?;
 
     let session = Session::with_takeover_profile(
         options.arming,
@@ -865,5 +978,22 @@ mod tests {
             asr_model_dir,
             Some(std::path::PathBuf::from("/opt/models/parakeet"))
         );
+    }
+
+    #[test]
+    fn parses_mcp_subcommand_and_output_flag() {
+        let cli = Cli::try_parse_from(["wingsuit", "mcp", "--armed", "--output", "DP-2"])
+            .expect("valid mcp flags");
+        let Some(Command::Mcp {
+            armed,
+            guide,
+            output,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected Mcp subcommand");
+        };
+        assert_eq!(resolve_arming_mode(armed, guide), ArmingMode::Armed);
+        assert_eq!(output.as_deref(), Some("DP-2"));
     }
 }
