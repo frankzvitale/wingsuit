@@ -21,6 +21,7 @@ futures-util = "0.3.34"
 glow = "0.18.0"
 jpeg-encoder = "0.7.1"
 khronos-egl = { version = "6.0.0", features = ["static"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "tracing", "api-27"] }
 pipewire = { version = "0.10.1", features = ["v0_3_33"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["charset", "http2", "json", "rustls-no-provider"] }
 rustix = { version = "1.1.6", features = ["fs"] }

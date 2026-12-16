@@ -5,19 +5,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, watch};
-use tracing::{info, instrument, warn};
+use tracing::{debug, info, instrument, warn};
 use wingsuit_core::{
-    DesktopAction, InferenceBackend, InputActuator, MultiTurnBudget, OverlaySurface, PortError,
-    ScreenCapture, Session, SessionOutcome, SessionPhase, SessionSnapshot,
+    Annotation, DesktopAction, InferenceBackend, InputActuator, MultiTurnBudget, OverlaySurface,
+    PortError, ScreenCapture, Session, SessionActivity, SessionOutcome, SessionPhase,
+    SessionSnapshot,
 };
 
 use crate::daemon::control::{
     ControlReply, ControlRequest, bind_control_socket, read_request, write_reply,
 };
+use crate::voice::{VoiceDirective, VoiceDirectiveSource};
 
 /// Zero-privilege actuator used in dry-run mode so virtual input protocols are never bound.
 #[derive(Debug, Default)]
@@ -136,8 +138,11 @@ enum WorkerCommand {
         request: ControlRequest,
         reply_tx: oneshot::Sender<ControlReply>,
     },
+    SpeechOnset,
     Shutdown,
 }
+
+type SpeechOnsetHook<C> = Box<dyn FnMut(&mut C) + Send>;
 
 struct SessionWorker<C, I, A, O> {
     session: Session,
@@ -145,6 +150,7 @@ struct SessionWorker<C, I, A, O> {
     inference: I,
     actuator: A,
     overlay: O,
+    on_speech_onset: Option<SpeechOnsetHook<C>>,
     max_turns: usize,
     started_at: Instant,
     shared: Arc<SharedState>,
@@ -163,10 +169,28 @@ where
                 let _ = self.overlay.clear();
                 break;
             }
-            if let WorkerCommand::Request { request, reply_tx } = cmd {
-                let reply = self.handle_request(request);
-                let _ = reply_tx.send(reply);
+            match cmd {
+                WorkerCommand::Shutdown => {
+                    let _ = self.overlay.clear();
+                    break;
+                }
+                WorkerCommand::SpeechOnset => self.handle_speech_onset(),
+                WorkerCommand::Request { request, reply_tx } => {
+                    let reply = self.handle_request(request);
+                    let _ = reply_tx.send(reply);
+                }
             }
+        }
+    }
+
+    fn handle_speech_onset(&mut self) {
+        if self.session.snapshot().phase == SessionPhase::Idle {
+            let _ = self.overlay.render(&[Annotation::TextBanner {
+                text: format!("[{}] listening...", SessionActivity::Listening.label()),
+            }]);
+        }
+        if let Some(hook) = self.on_speech_onset.as_mut() {
+            hook(&mut self.capture);
         }
     }
 
@@ -283,6 +307,8 @@ pub struct DaemonServer<C, I, A, O> {
     inference: Option<I>,
     actuator: Option<A>,
     overlay: Option<O>,
+    voice: Option<Box<dyn VoiceDirectiveSource + Send>>,
+    on_speech_onset: Option<SpeechOnsetHook<C>>,
     max_turns: usize,
     socket_path: PathBuf,
     listener: UnixListener,
@@ -358,6 +384,8 @@ where
             inference: Some(inference),
             actuator: Some(actuator),
             overlay: Some(overlay),
+            voice: None,
+            on_speech_onset: None,
             max_turns: 1,
             socket_path,
             listener,
@@ -369,6 +397,21 @@ where
     #[must_use]
     pub const fn with_max_turns(mut self, max_turns: usize) -> Self {
         self.max_turns = if max_turns == 0 { 1 } else { max_turns };
+        self
+    }
+
+    /// Attaches an optional local voice directive source polled alongside the UNIX control socket.
+    #[must_use]
+    pub fn with_voice_source(mut self, voice: Box<dyn VoiceDirectiveSource + Send>) -> Self {
+        self.voice = Some(voice);
+        self
+    }
+
+    /// Registers an optional hook run on the session worker when voice speech onset is detected
+    /// (e.g., speculative desktop frame capture).
+    #[must_use]
+    pub fn with_speech_onset_hook(mut self, hook: impl FnMut(&mut C) + Send + 'static) -> Self {
+        self.on_speech_onset = Some(Box::new(hook));
         self
     }
 
@@ -395,6 +438,11 @@ where
             .name("wingsuit-session".into())
             .spawn(move || worker.run(&cmd_rx))
             .map_err(|err| PortError::new("daemon", format!("spawn session thread: {err}")))?;
+        let voice_handle = self
+            .voice
+            .take()
+            .map(|voice| spawn_voice_poller(voice, cmd_tx.clone(), Arc::clone(&self.shared)))
+            .transpose()?;
 
         info!(socket = %self.socket_path.display(), "wingsuit daemon listening");
         loop {
@@ -402,7 +450,7 @@ where
                 _ = &mut shutdown => {
                     self.shared.record_shutdown();
                     let _ = cmd_tx.send(WorkerCommand::Shutdown);
-                    let _ = tokio::task::spawn_blocking(move || worker_handle.join()).await;
+                    join_daemon_threads(worker_handle, voice_handle).await;
                     return Ok(());
                 }
                 accepted = self.listener.accept() => {
@@ -411,6 +459,7 @@ where
                         Err(err) => {
                             self.shared.record_shutdown();
                             let _ = cmd_tx.send(WorkerCommand::Shutdown);
+                            join_daemon_threads(worker_handle, voice_handle).await;
                             return Err(PortError::new("control", format!("accept failed: {err}")));
                         }
                     };
@@ -452,11 +501,104 @@ where
             inference,
             actuator,
             overlay,
+            on_speech_onset: self.on_speech_onset.take(),
             max_turns: self.max_turns,
             started_at: Instant::now(),
             shared: Arc::clone(&self.shared),
         })
     }
+}
+
+const VOICE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+struct VoicePollerHandle {
+    stop_tx: mpsc::Sender<()>,
+    join: thread::JoinHandle<()>,
+}
+
+fn spawn_voice_poller(
+    mut voice: Box<dyn VoiceDirectiveSource + Send>,
+    cmd_tx: mpsc::Sender<WorkerCommand>,
+    shared: Arc<SharedState>,
+) -> Result<VoicePollerHandle, PortError> {
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let join = thread::Builder::new()
+        .name("wingsuit-voice".into())
+        .spawn(move || {
+            run_voice_poll_loop(voice.as_mut(), &cmd_tx, &shared, &stop_rx);
+        })
+        .map_err(|err| PortError::new("daemon", format!("spawn voice thread: {err}")))?;
+    Ok(VoicePollerHandle { stop_tx, join })
+}
+
+fn run_voice_poll_loop(
+    voice: &mut dyn VoiceDirectiveSource,
+    cmd_tx: &mpsc::Sender<WorkerCommand>,
+    shared: &Arc<SharedState>,
+    stop_rx: &mpsc::Receiver<()>,
+) {
+    let mut was_speaking = false;
+    while !shared.is_shutdown() {
+        poll_voice_once(voice, cmd_tx, shared, &mut was_speaking);
+        if stop_rx.recv_timeout(VOICE_POLL_INTERVAL).is_ok() {
+            break;
+        }
+    }
+}
+
+fn poll_voice_once(
+    voice: &mut dyn VoiceDirectiveSource,
+    cmd_tx: &mpsc::Sender<WorkerCommand>,
+    shared: &Arc<SharedState>,
+    was_speaking: &mut bool,
+) {
+    let directive = match voice.poll_directive() {
+        Ok(dir) => dir,
+        Err(err) => {
+            warn!(error = %err, "local voice pipeline error");
+            return;
+        }
+    };
+    let speaking = voice.is_speaking();
+    if speaking && !*was_speaking {
+        debug!("voice onset forwarded to session worker");
+        let _ = cmd_tx.send(WorkerCommand::SpeechOnset);
+    }
+    *was_speaking = speaking;
+
+    if let Some(directive) = directive {
+        dispatch_voice_directive(directive, cmd_tx, shared);
+    }
+}
+
+fn dispatch_voice_directive(
+    directive: VoiceDirective,
+    cmd_tx: &mpsc::Sender<WorkerCommand>,
+    shared: &Arc<SharedState>,
+) {
+    let request = match directive {
+        VoiceDirective::Abort => {
+            let reason = "voice stop".to_owned();
+            let _ = shared.record_abort(reason.clone());
+            ControlRequest::Abort {
+                reason: Some(reason),
+            }
+        }
+        VoiceDirective::Confirm => ControlRequest::Confirm,
+        VoiceDirective::Deny => ControlRequest::Deny,
+        VoiceDirective::Resume => ControlRequest::Resume,
+        VoiceDirective::Instruction(instruction) => ControlRequest::Instruct { instruction },
+    };
+    let (reply_tx, _ignored) = oneshot::channel();
+    let _ = cmd_tx.send(WorkerCommand::Request { request, reply_tx });
+}
+
+async fn join_daemon_threads(worker: thread::JoinHandle<()>, voice: Option<VoicePollerHandle>) {
+    if let Some(handle) = voice {
+        let _ = handle.stop_tx.send(());
+        let _ = tokio::task::spawn_blocking(move || handle.join.join()).await;
+    }
+    let _ = tokio::task::spawn_blocking(move || worker.join()).await;
 }
 
 async fn handle_client_connection(

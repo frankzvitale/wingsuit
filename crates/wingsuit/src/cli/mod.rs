@@ -8,6 +8,7 @@
 
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -30,6 +31,11 @@ use crate::inference::{
     GeminiLiveClient, GeminiLiveConfig, GeminiToolMode, MonitoredInference, OpenAiCompatClient,
     OpenAiCompatConfig, SecretKey, ThinkingLevel, default_thinking_level_for_model,
     gemini::DEFAULT_GEMINI_MODEL,
+};
+use crate::voice::{
+    DEFAULT_SPECULATIVE_FRAME_TTL, LocalVoicePipeline, ParakeetModelPaths, ParakeetTdtOrt,
+    PipeWireMicCapture, RmsVad, SileroVadOrt, SpeculativeScreenCapture, SpeechSignal, VadConfig,
+    VoiceDirectiveSource, WINGSUIT_MODEL_DIR_ENV,
 };
 
 /// Inference provider backend selected via `--provider`.
@@ -152,6 +158,14 @@ pub enum Command {
         #[arg(long)]
         decision_monitor: bool,
 
+        /// Enable local RAM-only microphone capture, VAD, and Parakeet TDT ASR.
+        #[arg(long)]
+        voice: bool,
+
+        /// Directory containing local ONNX voice models (`encoder-model.onnx`, `decoder_joint-model.onnx`, `vocab.txt`, optional `silero_vad.onnx`; falls back to `$WINGSUIT_MODEL_DIR`).
+        #[arg(long)]
+        asr_model_dir: Option<PathBuf>,
+
         /// Disable the `wlr-layer-shell` overlay even when available.
         #[arg(long)]
         no_overlay: bool,
@@ -255,6 +269,8 @@ struct RunOptions {
     max_turns: usize,
     planner: PlannerChoice,
     decision_monitor: bool,
+    voice: bool,
+    asr_model_dir: Option<PathBuf>,
     initial_instruction: Option<String>,
     enable_overlay: bool,
 }
@@ -284,6 +300,8 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
             thinking_level,
             computer_use,
             decision_monitor,
+            voice,
+            asr_model_dir,
             no_overlay,
         }) => {
             let arming = resolve_arming_mode(armed, guide);
@@ -303,6 +321,8 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
                 max_turns: resolved_turns,
                 planner,
                 decision_monitor,
+                voice,
+                asr_model_dir,
                 initial_instruction: instruction,
                 enable_overlay: !no_overlay,
             })
@@ -493,16 +513,67 @@ fn build_live_inference(
     ))))
 }
 
+fn build_live_voice(
+    model_dir: Option<&Path>,
+    speech_signal: Arc<SpeechSignal>,
+) -> Result<Box<dyn VoiceDirectiveSource + Send>, PortError> {
+    let resolved_dir = model_dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os(WINGSUIT_MODEL_DIR_ENV).map(PathBuf::from))
+        .ok_or_else(|| {
+            PortError::new(
+                "voice",
+                format!(
+                    "`--voice` requires `--asr-model-dir <DIR>` or `{WINGSUIT_MODEL_DIR_ENV}` pointing to local Parakeet TDT ONNX models"
+                ),
+            )
+        })?;
+    let paths = ParakeetModelPaths::from_dir(&resolved_dir)?;
+    let asr = ParakeetTdtOrt::from_dir(&resolved_dir)?;
+    let mic = PipeWireMicCapture::connect()?;
+    if let Some(silero_path) = paths.silero_vad.as_deref() {
+        let vad = SileroVadOrt::from_file(silero_path)?;
+        Ok(Box::new(LocalVoicePipeline::new(
+            mic,
+            vad,
+            asr,
+            VadConfig::default(),
+            speech_signal,
+        )))
+    } else {
+        Ok(Box::new(LocalVoicePipeline::new(
+            mic,
+            RmsVad::default(),
+            asr,
+            VadConfig::default(),
+            speech_signal,
+        )))
+    }
+}
+
 async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
     let runtime = tokio::runtime::Handle::current();
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    let speech_signal = SpeechSignal::new();
+    let voice_source = if options.voice {
+        Some(build_live_voice(
+            options.asr_model_dir.as_deref(),
+            Arc::clone(&speech_signal),
+        )?)
+    } else {
+        None
+    };
     let inference = build_live_inference(
         options.planner,
         options.decision_monitor,
         runtime.clone(),
         cancel_rx,
     )?;
-    let capture = WaylandScreenCapture::connect().await?;
+    let capture = SpeculativeScreenCapture::new(
+        WaylandScreenCapture::connect().await?,
+        speech_signal,
+        DEFAULT_SPECULATIVE_FRAME_TTL,
+    );
     let overlay = if options.enable_overlay {
         WaylandOverlay::connect_or_noop()
     } else {
@@ -527,7 +598,13 @@ async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
         overlay,
         cancel_tx,
     )?
-    .with_max_turns(options.max_turns);
+    .with_max_turns(options.max_turns)
+    .with_speech_onset_hook(|cap| {
+        let _ = cap.maybe_prefetch_on_speech_onset();
+    });
+    if let Some(voice) = voice_source {
+        daemon = daemon.with_voice_source(voice);
+    }
     drive_daemon_interactive(&mut daemon, options.initial_instruction).await
 }
 

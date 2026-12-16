@@ -25,6 +25,7 @@ let
     buildPkgs.libglvnd.dev
   ];
   libclangPath = "${buildPkgs.llvmPackages.libclang.lib}/lib";
+  ortDylibPath = "${buildPkgs.onnxruntime}/lib/libonnxruntime.so";
   clangResourceInclude = "${buildPkgs.llvmPackages.clang-unwrapped.lib}/lib/clang/${lib.versions.major buildPkgs.llvmPackages.clang-unwrapped.version}/include";
   bindgenExtraClangArgs = "-isystem ${clangResourceInclude} -isystem ${buildPkgs.glibc.dev}/include";
 
@@ -76,6 +77,7 @@ let
     export PKG_CONFIG_PATH="${pkgConfigPath}''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     export LIBCLANG_PATH="${libclangPath}"
     export BINDGEN_EXTRA_CLANG_ARGS="${bindgenExtraClangArgs}"
+    export ORT_DYLIB_PATH="${ortDylibPath}"
   '';
 in
 
@@ -256,6 +258,7 @@ in
     PKG_CONFIG_PATH = pkgConfigPath;
     LIBCLANG_PATH = libclangPath;
     BINDGEN_EXTRA_CLANG_ARGS = bindgenExtraClangArgs;
+    ORT_DYLIB_PATH = ortDylibPath;
   }
   // lib.optionalAttrs config.devenv.isTesting {
     TREEFMT_CI = "true";

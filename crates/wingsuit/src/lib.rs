@@ -5,6 +5,7 @@ pub mod daemon;
 pub mod desktop;
 pub mod doctor;
 pub mod inference;
+pub mod voice;
 
 /// Reports whether this binary was compiled with the `cuda` acceleration feature enabled.
 pub const fn cuda_compiled() -> bool {
