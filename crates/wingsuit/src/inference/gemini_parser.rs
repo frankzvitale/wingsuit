@@ -74,26 +74,43 @@ pub fn parse_gemini_response(raw_json: &str) -> Result<TurnResponse, PortError> 
     Ok(response)
 }
 
-fn dispatch_function_call(call: &FunctionCall, out: &mut TurnResponse) -> Result<(), PortError> {
-    if call.name == "annotate_screen" {
-        out.annotations.push(parse_annotation(&call.args)?);
+/// Translates a single provider tool call (`name`, JSON `args`) into desktop actions or overlay
+/// annotations on `out`.
+///
+/// Shared across Gemini `generateContent`, Gemini Live WebSocket, and OpenAI-compatible adapters.
+///
+/// # Errors
+///
+/// Returns [`PortError`] if coordinates are out of range or required fields are missing.
+pub fn apply_tool_call(
+    id: Option<&str>,
+    name: &str,
+    args: &Value,
+    out: &mut TurnResponse,
+) -> Result<(), PortError> {
+    if name == "annotate_screen" {
+        out.annotations.push(parse_annotation(args)?);
         return Ok(());
     }
 
-    let safety = parse_safety_hint(&call.args);
-    let intent = string_arg(&call.args, "intent").unwrap_or_else(|| call.name.replace('_', " "));
-    let actions = parse_actions(&call.name, &call.args)?;
+    let safety = parse_safety_hint(args);
+    let intent = string_arg(args, "intent").unwrap_or_else(|| name.replace('_', " "));
+    let actions = parse_actions(name, args)?;
 
     for action in actions {
         out.steps.push(ProposedStep {
-            call_id: call.id.clone(),
-            tool_name: Some(call.name.clone()),
+            call_id: id.map(ToOwned::to_owned),
+            tool_name: Some(name.to_owned()),
             action,
             intent: intent.clone(),
             provider_safety: safety.clone(),
         });
     }
     Ok(())
+}
+
+fn dispatch_function_call(call: &FunctionCall, out: &mut TurnResponse) -> Result<(), PortError> {
+    apply_tool_call(call.id.as_deref(), &call.name, &call.args, out)
 }
 
 fn parse_safety_hint(args: &Value) -> ProviderSafetyHint {

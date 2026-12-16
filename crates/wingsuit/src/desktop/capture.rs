@@ -39,7 +39,8 @@ use crate::desktop::dmabuf_egl::{
     EglDmaBufImporter, drm_fourcc_for_pixel_format,
 };
 use crate::desktop::frame_encode::{
-    DEFAULT_JPEG_QUALITY, RawPixelFormat, encode_frame_jpeg, normalize_damage_rect, normalize_point,
+    DEFAULT_JPEG_QUALITY, MAX_CAPTURE_LONG_EDGE, RawPixelFormat, encode_frame_jpeg,
+    normalize_damage_rect, normalize_point,
 };
 
 const FRAME_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -470,16 +471,23 @@ fn handle_dmabuf_frame(
         modifier: state.dmabuf_modifier.unwrap_or(DRM_FORMAT_MOD_INVALID),
         planes: &planes,
     };
-    if let Err(err) = egl.import_and_read_rgba(&desc, &mut state.scratch_rgba) {
-        warn!(error = %err, "EGL DMA-BUF frame import failed");
-        return;
-    }
-    let stride = usize::try_from(state.width).unwrap_or(0).saturating_mul(4);
+    let (dst_w, dst_h) = match egl.import_and_read_rgba_scaled(
+        &desc,
+        MAX_CAPTURE_LONG_EDGE,
+        &mut state.scratch_rgba,
+    ) {
+        Ok(dims) => dims,
+        Err(err) => {
+            warn!(error = %err, "EGL DMA-BUF frame import failed");
+            return;
+        }
+    };
+    let stride = usize::try_from(dst_w).unwrap_or(0).saturating_mul(4);
     publish_swapped_frame(
         slot,
         FrameMeta {
-            width: state.width,
-            height: state.height,
+            width: dst_w,
+            height: dst_h,
             stride,
             pixel_format: RawPixelFormat::Rgba,
             timestamp_ms,

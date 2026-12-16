@@ -85,7 +85,7 @@ pub fn default_thinking_level_for_model(model: &str) -> Option<ThinkingLevel> {
 
 static RUSTLS_INIT: Once = Once::new();
 
-fn ensure_rustls_provider() {
+pub(crate) fn ensure_rustls_provider() {
     RUSTLS_INIT.call_once(|| {
         #[expect(
             deprecated,
@@ -211,6 +211,7 @@ impl GeminiClient {
         );
 
         let (status, body) = race_cancel(
+            "gemini",
             self.cancel.as_ref(),
             self.send_and_read(&endpoint, &payload),
         )
@@ -260,7 +261,8 @@ impl GeminiClient {
     }
 }
 
-async fn race_cancel<T, F>(
+pub(crate) async fn race_cancel<T, F>(
+    context: &'static str,
     cancel: Option<&watch::Receiver<bool>>,
     future: F,
 ) -> Result<T, PortError>
@@ -274,7 +276,7 @@ where
     tokio::select! {
         biased;
         () = wait_until_cancelled(&mut rx) => Err(PortError::new(
-            "gemini",
+            context,
             "request cancelled by takeover or shutdown",
         )),
         result = future => result,
@@ -287,7 +289,7 @@ async fn wait_until_cancelled(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-fn format_reqwest_error(action: &str, err: reqwest::Error) -> String {
+pub(crate) fn format_reqwest_error(action: &str, err: reqwest::Error) -> String {
     let qualifier = if err.is_timeout() {
         " (timed out)"
     } else if err.is_connect() {
@@ -316,7 +318,7 @@ fn format_http_status_error(status: reqwest::StatusCode, body: &str, api_key: &s
     }
 }
 
-fn redact_secret(text: &str, secret: &str) -> String {
+pub(crate) fn redact_secret(text: &str, secret: &str) -> String {
     if secret.is_empty() {
         return text.to_owned();
     }
@@ -435,7 +437,7 @@ fn build_tools_payload(mode: GeminiToolMode) -> Value {
     }
 }
 
-fn direct_function_declarations() -> Vec<Value> {
+pub(crate) fn direct_function_declarations() -> Vec<Value> {
     vec![
         click_tool_declaration(
             "click_at",
@@ -613,7 +615,7 @@ fn build_function_response_part(entry: &ActionHistoryEntry) -> Option<Value> {
     Some(json!({ "functionResponse": fn_resp }))
 }
 
-fn format_user_instruction(instruction: &str, history: &[ActionHistoryEntry]) -> String {
+pub(crate) fn format_user_instruction(instruction: &str, history: &[ActionHistoryEntry]) -> String {
     if history.is_empty() {
         return instruction.to_owned();
     }
