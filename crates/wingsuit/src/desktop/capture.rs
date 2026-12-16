@@ -101,10 +101,19 @@ impl StreamFormatState {
     }
 }
 
+/// Portal-reported logical stream geometry used to correlate a `ScreenCast` stream
+/// back to a specific compositor `wl_output`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamGeometry {
+    pub position: Option<(i32, i32)>,
+    pub size: Option<(u32, u32)>,
+}
+
 /// Live `ScreenCapture` backed by `xdg-desktop-portal` `ScreenCast` and PipeWire.
 pub struct WaylandScreenCapture {
     slot: Arc<(Mutex<FrameSlot>, Condvar)>,
     damage_epoch: Arc<AtomicU64>,
+    stream_geometry: StreamGeometry,
     quit_tx: Option<pw::channel::Sender<()>>,
     worker: Option<JoinHandle<()>>,
     _portal_session: PortalSession<Screencast>,
@@ -137,7 +146,7 @@ impl WaylandScreenCapture {
     /// or the PipeWire worker thread cannot start.
     #[instrument(skip_all)]
     pub async fn connect() -> Result<Self, PortError> {
-        let (portal_session, node_id, pw_fd) = open_portal_screencast().await?;
+        let (portal_session, node_id, stream_geometry, pw_fd) = open_portal_screencast().await?;
         let initial_slot = FrameSlot::default();
         let damage_epoch = Arc::clone(&initial_slot.damage_epoch);
         let slot = Arc::new((Mutex::new(initial_slot), Condvar::new()));
@@ -156,6 +165,7 @@ impl WaylandScreenCapture {
         Ok(Self {
             slot,
             damage_epoch,
+            stream_geometry,
             quit_tx: Some(quit_tx),
             worker: Some(worker),
             _portal_session: portal_session,
@@ -166,6 +176,12 @@ impl WaylandScreenCapture {
     #[must_use]
     pub fn damage_epoch(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.damage_epoch)
+    }
+
+    /// Returns the portal-reported position and size of the selected `ScreenCast` stream.
+    #[must_use]
+    pub const fn stream_geometry(&self) -> StreamGeometry {
+        self.stream_geometry
     }
 }
 
@@ -228,7 +244,8 @@ impl ScreenCapture for WaylandScreenCapture {
     }
 }
 
-async fn open_portal_screencast() -> Result<(PortalSession<Screencast>, u32, OwnedFd), PortError> {
+async fn open_portal_screencast()
+-> Result<(PortalSession<Screencast>, u32, StreamGeometry, OwnedFd), PortError> {
     let proxy = Screencast::new()
         .await
         .map_err(|err| PortError::new("capture", format!("ScreenCast portal init: {err}")))?;
@@ -261,13 +278,22 @@ async fn open_portal_screencast() -> Result<(PortalSession<Screencast>, u32, Own
         .first()
         .ok_or_else(|| PortError::new("capture", "portal returned no PipeWire streams"))?;
     let node_id = stream.pipe_wire_node_id();
+    let stream_size = stream.size().and_then(|(w, h)| {
+        let w = u32::try_from(w).ok()?;
+        let h = u32::try_from(h).ok()?;
+        (w > 0 && h > 0).then_some((w, h))
+    });
+    let stream_geometry = StreamGeometry {
+        position: stream.position(),
+        size: stream_size,
+    };
 
     let pw_fd = proxy
         .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
         .await
         .map_err(|err| PortError::new("capture", format!("open_pipe_wire_remote failed: {err}")))?;
 
-    Ok((session, node_id, pw_fd))
+    Ok((session, node_id, stream_geometry, pw_fd))
 }
 
 fn run_pipewire_loop(

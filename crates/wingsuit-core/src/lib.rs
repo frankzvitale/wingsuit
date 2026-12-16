@@ -7,6 +7,7 @@
 
 pub mod action;
 pub mod local_command;
+pub mod monitor;
 pub mod ports;
 pub mod safety;
 pub mod session;
@@ -16,6 +17,10 @@ pub mod viewport;
 
 pub use action::{Annotation, DesktopAction, MouseButton, ProposedStep, ScrollDelta};
 pub use local_command::{DEFAULT_FOLLOWUP_WINDOW_MS, LocalCommandParser, LocalCommandPlan};
+pub use monitor::{
+    GlobalLogicalPoint, MonitorGeometry, MonitorTarget, OutputId, OutputTransform,
+    correlate_stream_output,
+};
 pub use ports::{
     ActionExecutionStatus, ActionHistoryEntry, Frame, InferenceBackend, InputActuator,
     OverlaySurface, PortError, ScreenCapture, TurnRequest, TurnResponse, VoiceInput,

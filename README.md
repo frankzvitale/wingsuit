@@ -114,6 +114,30 @@ To verify live on your Niri desktop:
    - When a high-risk action shows a `QuestionPrompt` banner,
      test `wingsuit confirm` and `wingsuit deny`.
 
+## Additional modes and providers
+
+- **Guide mode** (visual annotations only, hard-refuses all OS input):
+  `wingsuit run --guide`
+- **Providers**:
+  - `--provider gemini` (default: `gemini-3-flash-preview` fast direct tools)
+  - `--provider gemini-live` (`gemini-4-live` warm WebSocket session)
+  - `--provider openai-compat --base-url http://127.0.0.1:11434/v1`
+    (stateless local VLMs via Ollama/llama.cpp/vLLM, `store: false`)
+  - `--decision-monitor` adds parallel `gemini-decision-2` visual safety
+    and prompt-injection gating
+- **Local RAM-only voice pipeline**:
+  `wingsuit run --voice --asr-model-dir /path/to/parakeet-onnx`
+  (PipeWire 16 kHz mic -> Silero/RMS speculative VAD -> Parakeet TDT v3 via
+  `ort`, hands-free `"confirm"` / `"deny"` / `"stop"` / `"resume"`; use
+  `.#wingsuit-cuda` for GPU execution providers)
+- **Multi-monitor targeting**:
+  auto-correlates the ScreenCast stream to Niri's `wl_output`
+  for aligned overlay and virtual pointer binding,
+  or override with `--output DP-1`
+- **Optional MCP server**
+  (stdio JSON-RPC 2.0 routed through `Session` and `SafetyGate`):
+  `wingsuit mcp` (defaults to `--dry-run`; pass `--armed` or `--guide`)
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

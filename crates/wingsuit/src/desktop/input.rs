@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 use rustix::fs::{MemfdFlags, memfd_create};
 use rustix::io::write as rustix_write;
 use tokio::runtime::Handle;
-use tracing::instrument;
+use tracing::{debug, instrument, warn};
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle,
+    Connection, Dispatch, EventQueue, Proxy as _, QueueHandle,
     globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_keyboard::KeymapFormat, wl_pointer, wl_registry, wl_seat},
+    protocol::{wl_keyboard::KeymapFormat, wl_output, wl_pointer, wl_registry, wl_seat},
 };
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
@@ -52,7 +52,10 @@ impl std::fmt::Debug for WaylandVirtualInput {
     }
 }
 
-struct InputState;
+#[derive(Default)]
+struct InputState {
+    outputs: Vec<(wl_output::WlOutput, Option<String>)>,
+}
 
 impl Drop for WaylandVirtualInput {
     fn drop(&mut self) {
@@ -72,6 +75,20 @@ impl WaylandVirtualInput {
     /// `zwlr_virtual_pointer_manager_v1` or `zwp_virtual_keyboard_manager_v1`.
     #[instrument(skip_all)]
     pub fn connect(runtime: Handle) -> Result<Self, PortError> {
+        Self::connect_for_output(runtime, None)
+    }
+
+    /// Connects to the active Wayland compositor, optionally pinning virtual pointer coordinates
+    /// to the named `wl_output` via `create_virtual_pointer_with_output` (protocol v2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if the Wayland connection fails or virtual input globals are absent.
+    #[instrument(skip_all)]
+    pub fn connect_for_output(
+        runtime: Handle,
+        target_output: Option<&str>,
+    ) -> Result<Self, PortError> {
         let conn = Connection::connect_to_env()
             .map_err(|err| PortError::new("input", format!("wayland connect failed: {err}")))?;
         let (globals, mut event_queue) = registry_queue_init::<InputState>(&conn)
@@ -96,11 +113,34 @@ impl WaylandVirtualInput {
                 )
             })?;
 
-        let pointer = pointer_mgr.create_virtual_pointer(Some(&seat), &qh, ());
+        let mut state = bind_outputs_for_matching(&globals, &qh, &mut event_queue, target_output)?;
+        let matched_output = target_output.and_then(|name| {
+            state
+                .outputs
+                .iter()
+                .find_map(|(out, out_name)| (out_name.as_deref() == Some(name)).then_some(out))
+        });
+
+        let pointer = if pointer_mgr.version() >= 2 && matched_output.is_some() {
+            debug!(
+                target = ?target_output,
+                "binding zwlr_virtual_pointer_v1 to matched wl_output"
+            );
+            pointer_mgr.create_virtual_pointer_with_output(Some(&seat), matched_output, &qh, ())
+        } else {
+            if let Some(target) = target_output {
+                warn!(
+                    target,
+                    manager_version = pointer_mgr.version(),
+                    matched = matched_output.is_some(),
+                    "unable to pin zwlr_virtual_pointer_v1 to target wl_output; falling back to global pointer"
+                );
+            }
+            pointer_mgr.create_virtual_pointer(Some(&seat), &qh, ())
+        };
         let keyboard = keyboard_mgr.create_virtual_keyboard(&seat, &qh, ());
         upload_xkb_keymap(&keyboard)?;
 
-        let mut state = InputState;
         event_queue
             .roundtrip(&mut state)
             .map_err(|err| PortError::new("input", format!("initial roundtrip failed: {err}")))?;
@@ -267,6 +307,52 @@ fn upload_xkb_keymap(keyboard: &ZwpVirtualKeyboardV1) -> Result<(), PortError> {
         .map_err(|_| PortError::new("input", "XKB keymap exceeded u32 length"))?;
     keyboard.keymap(u32::from(KeymapFormat::XkbV1), fd.as_fd(), size);
     Ok(())
+}
+
+fn bind_outputs_for_matching(
+    globals: &wayland_client::globals::GlobalList,
+    qh: &QueueHandle<InputState>,
+    event_queue: &mut EventQueue<InputState>,
+    target_output: Option<&str>,
+) -> Result<InputState, PortError> {
+    let mut state = InputState::default();
+    if target_output.is_none() {
+        return Ok(state);
+    }
+    let output_globals: Vec<(u32, u32)> = globals.contents().with_list(|list| {
+        list.iter()
+            .filter(|g| g.interface == "wl_output")
+            .map(|g| (g.name, g.version.min(4)))
+            .collect()
+    });
+    for (global_name, version) in output_globals {
+        let idx = state.outputs.len();
+        let output: wl_output::WlOutput = globals.registry().bind(global_name, version, qh, idx);
+        state.outputs.push((output, None));
+    }
+    if !state.outputs.is_empty() {
+        event_queue
+            .roundtrip(&mut state)
+            .map_err(|err| PortError::new("input", format!("output discovery failed: {err}")))?;
+    }
+    Ok(state)
+}
+
+impl Dispatch<wl_output::WlOutput, usize> for InputState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_output::WlOutput,
+        event: wl_output::Event,
+        &index: &usize,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event
+            && let Some((_, slot_name)) = state.outputs.get_mut(index)
+        {
+            *slot_name = Some(name);
+        }
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for InputState {

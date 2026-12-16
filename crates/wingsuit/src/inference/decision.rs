@@ -15,8 +15,8 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tracing::{debug, instrument};
 use wingsuit_core::{
-    ActionHistoryEntry, Frame, InferenceBackend, PortError, ProposedStep, ProviderSafetyHint,
-    TurnRequest, TurnResponse,
+    ActionHistoryEntry, Frame, InferenceBackend, MonitorTarget, OutputId, PortError, ProposedStep,
+    ProviderSafetyHint, TurnRequest, TurnResponse,
 };
 
 use crate::inference::gemini::{
@@ -161,6 +161,41 @@ impl GeminiDecisionMonitor {
         let body = self.post_decisions(&payload).await?;
         let prob = parse_noul_probability(&body, "goal_completed")?;
         Ok(prob >= self.config.completion_threshold)
+    }
+
+    /// Visually selects which monitor thumbnail matches `instruction` using a `choice` question
+    /// on `POST /v1beta/decisions` (fallback when local compositor IPC cannot match a window name).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if `candidates` is empty, cancelled, transport fails, or response is invalid.
+    #[instrument(skip_all, fields(model = %self.config.model, monitors = candidates.len()))]
+    pub async fn select_monitor_async(
+        &self,
+        candidates: &[(OutputId, Frame)],
+        instruction: &str,
+    ) -> Result<MonitorTarget, PortError> {
+        if candidates.is_empty() {
+            return Err(PortError::new(
+                "decision",
+                "monitor selection requires at least one candidate monitor",
+            ));
+        }
+        if candidates.len() == 1
+            && let Some((only, _)) = candidates.first()
+        {
+            return Ok(MonitorTarget {
+                output: only.clone(),
+                reason: "single available monitor".into(),
+            });
+        }
+        let payload = build_monitor_selection_payload(&self.config.model, candidates, instruction);
+        let body = self.post_decisions(&payload).await?;
+        let chosen = parse_monitor_selection(&body, candidates)?;
+        Ok(MonitorTarget {
+            output: chosen,
+            reason: "gemini-decision-2 visual selection".into(),
+        })
     }
 
     /// Synchronous wrapper around [`Self::check_goal_completed_async`] for `SessionWorker`.
@@ -430,4 +465,74 @@ pub fn parse_noul_probability(raw_json: &str, key: &str) -> Result<f64, PortErro
             )
         })?;
     Ok(score.clamp(0.0, 1.0))
+}
+
+/// Builds a `gemini-decision-2` `choice` payload over labeled monitor thumbnails.
+pub fn build_monitor_selection_payload(
+    model: &str,
+    candidates: &[(OutputId, Frame)],
+    instruction: &str,
+) -> Value {
+    let mut input = Vec::with_capacity(candidates.len() * 2 + 1);
+    let mut choices = Vec::with_capacity(candidates.len());
+    for (output_id, frame) in candidates {
+        choices.push(output_id.as_str().to_owned());
+        input.push(json!({
+            "type": "text",
+            "text": format!("Monitor `{}` ({}x{}):", output_id.as_str(), frame.width, frame.height),
+        }));
+        input.push(json!({
+            "type": "image",
+            "mime_type": frame.mime_type,
+            "data": STANDARD.encode(&frame.encoded_bytes),
+        }));
+    }
+    input.push(json!({
+        "type": "text",
+        "text": format!("User desktop instruction: {instruction}"),
+    }));
+    json!({
+        "model": model,
+        "input": input,
+        "questions": {
+            "target_monitor": {
+                "type": "choice",
+                "choices": choices,
+                "instructions": "Select the monitor connector ID showing the application or UI element needed to fulfill the user desktop instruction."
+            }
+        }
+    })
+}
+
+/// Extracts the chosen monitor [`OutputId`] from a `gemini-decision-2` `choice` response.
+///
+/// # Errors
+///
+/// Returns [`PortError`] if the JSON is invalid or the chosen label is not among `candidates`.
+pub fn parse_monitor_selection(
+    raw_json: &str,
+    candidates: &[(OutputId, Frame)],
+) -> Result<OutputId, PortError> {
+    let parsed: DecisionsResponse = serde_json::from_str(raw_json)
+        .map_err(|err| PortError::new("decision", format!("invalid Decisions JSON: {err}")))?;
+    let chosen = parsed
+        .answers
+        .get("target_monitor")
+        .and_then(|ans| ans.get("choice"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            PortError::new(
+                "decision",
+                "Decisions response missing `target_monitor.choice` string",
+            )
+        })?;
+    candidates
+        .iter()
+        .find_map(|(id, _)| (id.as_str() == chosen).then(|| id.clone()))
+        .ok_or_else(|| {
+            PortError::new(
+                "decision",
+                format!("Decisions returned unknown monitor choice `{chosen}`"),
+            )
+        })
 }

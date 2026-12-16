@@ -21,8 +21,8 @@ use wingsuit::inference::openai_compat::{
     OpenAiCompatClient, OpenAiCompatConfig, build_openai_chat_request_body,
 };
 use wingsuit_core::{
-    Annotation, DesktopAction, Frame, InferenceBackend, MouseButton, PortError, ProposedStep,
-    ProviderSafetyHint, TurnRequest, TurnResponse, ViewportPoint, ViewportRect,
+    Annotation, DesktopAction, Frame, InferenceBackend, MouseButton, OutputId, PortError,
+    ProposedStep, ProviderSafetyHint, TurnRequest, TurnResponse, ViewportPoint, ViewportRect,
 };
 
 fn sample_frame() -> Frame {
@@ -384,6 +384,72 @@ async fn decision_monitor_checks_goal_completion_and_redacts_boundary_secrets() 
     let rendered = err.to_string();
     assert!(!rendered.contains("test-decision-dummy"));
     assert!(!rendered.contains("00000"));
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn decision_monitor_selects_target_monitor_from_labeled_thumbnails() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (req_tx, req_rx) = oneshot::channel::<String>();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buf = [0_u8; 16384];
+        let n = stream.read(&mut buf).await.unwrap_or(0);
+        let _ = req_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+        let body = r#"{"answers":{"target_monitor":{"type":"choice","choice":"HDMI-A-1"}}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+
+    let monitor = GeminiDecisionMonitor::new(
+        DecisionConfig {
+            base_url: format!("http://{addr}/v1beta"),
+            ..DecisionConfig::default()
+        },
+        SecretKey::new("test-key").expect("valid key"),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("build decision monitor");
+
+    assert!(monitor.select_monitor_async(&[], "click").await.is_err());
+
+    let single = vec![(OutputId::new("DP-1").expect("id"), sample_frame())];
+    assert_eq!(
+        monitor
+            .select_monitor_async(&single, "click")
+            .await
+            .expect("single")
+            .output
+            .as_str(),
+        "DP-1"
+    );
+
+    let candidates = vec![
+        (OutputId::new("DP-1").expect("id"), sample_frame()),
+        (OutputId::new("HDMI-A-1").expect("id"), sample_frame()),
+    ];
+    let target = monitor
+        .select_monitor_async(&candidates, "reply to the Slack thread")
+        .await
+        .expect("select monitor");
+    assert_eq!(target.output.as_str(), "HDMI-A-1");
+
+    let raw_req = req_rx.await.expect("captured request");
+    assert!(raw_req.contains("\"type\":\"choice\"") || raw_req.contains("\"type\": \"choice\""));
+    assert!(raw_req.contains("HDMI-A-1") && raw_req.contains("DP-1"));
+    assert!(
+        wingsuit::inference::decision::parse_monitor_selection(
+            r#"{"answers":{"target_monitor":{"type":"choice","choice":"VGA-9"}}}"#,
+            &candidates,
+        )
+        .is_err()
+    );
     let _ = server.await;
 }
 

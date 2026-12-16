@@ -556,6 +556,14 @@ impl Session {
         actuator: &mut impl InputActuator,
         overlay: &mut impl OverlaySurface,
     ) -> Result<SessionOutcome, PortError> {
+        if let SessionState::PausedByTakeover { reason } = &self.state {
+            return Ok(SessionOutcome::PausedByTakeover {
+                reason: reason.clone(),
+            });
+        }
+        if !matches!(self.state, SessionState::AwaitingConfirmation { .. }) {
+            return Ok(SessionOutcome::Executed { count: 0 });
+        }
         let SessionState::AwaitingConfirmation { step, reason } =
             std::mem::replace(&mut self.state, SessionState::Idle)
         else {
