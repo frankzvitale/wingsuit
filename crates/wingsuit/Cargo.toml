@@ -10,7 +10,7 @@ repository.workspace = true
 [features]
 default = []
 # Enables CUDA execution providers for local ML adapters (built via `.#wingsuit-cuda`).
-cuda = []
+cuda = ["ort/cuda"]
 
 [dependencies]
 ashpd.workspace = true
@@ -21,6 +21,7 @@ futures-util.workspace = true
 glow.workspace = true
 jpeg-encoder.workspace = true
 khronos-egl.workspace = true
+ort.workspace = true
 pipewire.workspace = true
 reqwest.workspace = true
 rustix.workspace = true

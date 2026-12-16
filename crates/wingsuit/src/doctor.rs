@@ -18,6 +18,7 @@ use crate::cuda_compiled;
 use crate::daemon::{ControlRequest, send_control_request};
 use crate::desktop::OVERLAY_NAMESPACE;
 use crate::inference::{SecretKey, SecretPresence};
+use crate::voice::{OrtRuntimeStatus, probe_onnx_runtime};
 
 const NIRI_OVERLAY_RULE_SNIPPET: &str = r#"layer-rule { match namespace="^wingsuit-overlay$"; block-out-from "screencast" kind="hide"; }"#;
 
@@ -162,6 +163,7 @@ pub struct DoctorSnapshot {
     pub screencast_portal: PortalProbe,
     pub niri_rule: NiriRuleProbe,
     pub gemini_credential: SecretPresence,
+    pub ort_runtime: OrtRuntimeStatus,
 }
 
 /// Purely evaluates a [`DoctorSnapshot`] into a structured [`DoctorReport`].
@@ -175,6 +177,7 @@ pub fn evaluate_report(snapshot: &DoctorSnapshot) -> DoctorReport {
         check_screencast_portal(&snapshot.screencast_portal),
         check_runtime_socket(snapshot),
         check_gemini_credential(&snapshot.gemini_credential),
+        check_onnx_runtime(&snapshot.ort_runtime),
     ];
     if let Some(niri_check) = check_niri_rule(&snapshot.niri_rule) {
         checks.push(niri_check);
@@ -198,6 +201,7 @@ async fn collect_live_snapshot(socket_path: &Path) -> DoctorSnapshot {
     let screencast_portal = probe_screencast_portal().await;
     let niri_rule = probe_niri_rule(is_niri_session(desktop_label.as_deref()));
     let gemini_credential = SecretKey::probe_env_or_file("GEMINI_API_KEY", "GEMINI_API_KEY_FILE");
+    let ort_runtime = probe_onnx_runtime();
 
     DoctorSnapshot {
         cuda_compiled: cuda_compiled(),
@@ -208,6 +212,39 @@ async fn collect_live_snapshot(socket_path: &Path) -> DoctorSnapshot {
         screencast_portal,
         niri_rule,
         gemini_credential,
+        ort_runtime,
+    }
+}
+
+fn check_onnx_runtime(ort: &OrtRuntimeStatus) -> DoctorCheck {
+    match ort {
+        OrtRuntimeStatus::Configured(path) => DoctorCheck {
+            name: "onnxruntime",
+            status: CheckStatus::Ok,
+            detail: format!("ORT_DYLIB_PATH ready ({})", path.display()),
+            hint: None,
+        },
+        OrtRuntimeStatus::MissingPath(path) => DoctorCheck {
+            name: "onnxruntime",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "ORT_DYLIB_PATH points to missing library ({})",
+                path.display()
+            ),
+            hint: Some(
+                "Run via `nix run .#default` or `devenv shell` so ORT_DYLIB_PATH points to libonnxruntime.so."
+                    .into(),
+            ),
+        },
+        OrtRuntimeStatus::Unset => DoctorCheck {
+            name: "onnxruntime",
+            status: CheckStatus::Warn,
+            detail: "ORT_DYLIB_PATH unset (fine for text mode; needed for `--voice`)".into(),
+            hint: Some(
+                "Run via `nix run .#default` / `.#wingsuit-cuda` or set ORT_DYLIB_PATH for local voice ASR."
+                    .into(),
+            ),
+        },
     }
 }
 
@@ -692,6 +729,9 @@ mod tests {
                 "/home/user/.config/niri/config.kdl",
             )),
             gemini_credential: SecretPresence::EnvVarSet,
+            ort_runtime: OrtRuntimeStatus::Configured(PathBuf::from(
+                "/nix/store/onnxruntime/lib/libonnxruntime.so",
+            )),
         }
     }
 
@@ -748,6 +788,29 @@ mod tests {
             .expect("control-socket check");
         assert_eq!(socket_check.status, CheckStatus::Warn);
         assert!(socket_check.detail.contains("stale socket"));
+    }
+
+    #[test]
+    fn onnxruntime_missing_and_unset_report_non_blocking_warnings() {
+        for (ort_status, needle) in [
+            (
+                OrtRuntimeStatus::MissingPath(PathBuf::from("/missing/libonnxruntime.so")),
+                "missing library",
+            ),
+            (OrtRuntimeStatus::Unset, "ORT_DYLIB_PATH unset"),
+        ] {
+            let mut snap = healthy_niri_snapshot();
+            snap.ort_runtime = ort_status;
+            let report = evaluate_report(&snap);
+            assert!(!report.has_failures());
+            let ort_check = report
+                .checks
+                .iter()
+                .find(|c| c.name == "onnxruntime")
+                .expect("onnxruntime check");
+            assert_eq!(ort_check.status, CheckStatus::Warn);
+            assert!(ort_check.detail.contains(needle));
+        }
     }
 
     #[test]

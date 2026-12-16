@@ -6,6 +6,7 @@
 
 use std::io::Cursor;
 use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -56,12 +57,24 @@ struct RawFrame {
     damage: Vec<ViewportRect>,
 }
 
-#[derive(Default)]
 struct FrameSlot {
     raw: Option<RawFrame>,
     fresh: bool,
     closed: bool,
     error: Option<String>,
+    damage_epoch: Arc<AtomicU64>,
+}
+
+impl Default for FrameSlot {
+    fn default() -> Self {
+        Self {
+            raw: None,
+            fresh: false,
+            closed: false,
+            error: None,
+            damage_epoch: Arc::new(AtomicU64::new(0)),
+        }
+    }
 }
 
 struct StreamFormatState {
@@ -91,6 +104,7 @@ impl StreamFormatState {
 /// Live `ScreenCapture` backed by `xdg-desktop-portal` `ScreenCast` and PipeWire.
 pub struct WaylandScreenCapture {
     slot: Arc<(Mutex<FrameSlot>, Condvar)>,
+    damage_epoch: Arc<AtomicU64>,
     quit_tx: Option<pw::channel::Sender<()>>,
     worker: Option<JoinHandle<()>>,
     _portal_session: PortalSession<Screencast>,
@@ -124,7 +138,9 @@ impl WaylandScreenCapture {
     #[instrument(skip_all)]
     pub async fn connect() -> Result<Self, PortError> {
         let (portal_session, node_id, pw_fd) = open_portal_screencast().await?;
-        let slot = Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
+        let initial_slot = FrameSlot::default();
+        let damage_epoch = Arc::clone(&initial_slot.damage_epoch);
+        let slot = Arc::new((Mutex::new(initial_slot), Condvar::new()));
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
 
         let worker_slot = Arc::clone(&slot);
@@ -139,10 +155,17 @@ impl WaylandScreenCapture {
 
         Ok(Self {
             slot,
+            damage_epoch,
             quit_tx: Some(quit_tx),
             worker: Some(worker),
             _portal_session: portal_session,
         })
+    }
+
+    /// Returns a shared counter incremented whenever a new PipeWire desktop frame arrives.
+    #[must_use]
+    pub fn damage_epoch(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.damage_epoch)
     }
 }
 
@@ -859,6 +882,7 @@ fn publish_shm_frame(slot: &Arc<(Mutex<FrameSlot>, Condvar)>, meta: FrameMeta, r
         guard.raw = Some(frame_from_meta(meta, raw.to_vec()));
     }
     guard.fresh = true;
+    guard.damage_epoch.fetch_add(1, Ordering::AcqRel);
     cvar.notify_all();
 }
 
@@ -879,6 +903,7 @@ fn publish_swapped_frame(
         guard.raw = Some(frame_from_meta(meta, owned));
     }
     guard.fresh = true;
+    guard.damage_epoch.fetch_add(1, Ordering::AcqRel);
     cvar.notify_all();
 }
 

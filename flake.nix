@@ -83,6 +83,8 @@
           craneCtx = mkCrane pkgs;
           pname = if cudaSupport then "wingsuit-cuda" else "wingsuit";
           featureFlags = lib.optionalString cudaSupport " --features cuda";
+          onnxruntime =
+            if cudaSupport then pkgs.onnxruntime.override { cudaSupport = true; } else pkgs.onnxruntime;
           args = craneCtx.commonArgs // {
             inherit pname;
             cargoExtraArgs = if cudaSupport then "--locked -p wingsuit --features cuda" else "--locked";
@@ -94,6 +96,15 @@
               inherit cargoArtifacts;
               cargoExtraArgs = "--locked -p wingsuit${featureFlags}";
               doCheck = false;
+              nativeBuildInputs =
+                args.nativeBuildInputs
+                ++ [ pkgs.makeWrapper ]
+                ++ lib.optionals cudaSupport [ pkgs.autoAddDriverRunpath ];
+              postInstall = ''
+                wrapProgram "$out/bin/wingsuit" \
+                  --set-default ORT_DYLIB_PATH "${onnxruntime}/lib/libonnxruntime.so" \
+                  --prefix LD_LIBRARY_PATH : "${onnxruntime}/lib"
+              '';
               meta = {
                 description = "Low-latency desktop control and overlay daemon for Wayland Linux";
                 license = lib.licenses.mit;
