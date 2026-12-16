@@ -456,7 +456,14 @@ fn build_base_inference(
             Ok(BaseInference::GeminiLive(Box::new(client)))
         }
         PlannerChoice::OpenAiCompat { model, base_url } => {
-            let api_key = SecretKey::from_env_or_file("OPENAI_API_KEY", "OPENAI_API_KEY_FILE").ok();
+            let api_key =
+                match SecretKey::probe_env_or_file("OPENAI_API_KEY", "OPENAI_API_KEY_FILE") {
+                    crate::inference::SecretPresence::NotSet => None,
+                    _ => Some(SecretKey::from_env_or_file(
+                        "OPENAI_API_KEY",
+                        "OPENAI_API_KEY_FILE",
+                    )?),
+                };
             let config = OpenAiCompatConfig {
                 base_url,
                 model,

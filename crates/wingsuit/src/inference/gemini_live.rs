@@ -1,7 +1,9 @@
 //! Bidirectional WebSocket adapter for Gemini Live (`gemini-4-live` / `gemini-3.8-live`).
 //!
 //! Maintains a warm persistent WebSocket session over `BidiGenerateContent` so desktop frames and
-//! user instructions stream without per-turn TCP/TLS/HTTP setup overhead.
+//! user instructions stream without per-turn TCP/TLS/HTTP setup overhead. Taking ownership of the
+//! active session during each turn guarantees any mid-flight cancellation or timeout drops the
+//! desynchronized socket and cleanly reconnects on the next turn.
 
 use std::time::{Duration, Instant};
 
@@ -16,7 +18,10 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tracing::{debug, instrument};
-use wingsuit_core::{InferenceBackend, PortError, TurnRequest, TurnResponse};
+use wingsuit_core::{
+    ActionExecutionStatus, ActionHistoryEntry, InferenceBackend, PortError, TurnRequest,
+    TurnResponse,
+};
 
 use crate::inference::gemini::{
     direct_function_declarations, ensure_rustls_provider, format_user_instruction, race_cancel,
@@ -34,6 +39,16 @@ pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "gemini-4-live";
 const DEFAULT_LIVE_TIMEOUT_SECS: u64 = 30;
 
 type LiveSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct PendingToolCall {
+    id: String,
+    name: String,
+}
+
+struct LiveSession {
+    ws: LiveSocket,
+    pending_calls: Vec<PendingToolCall>,
+}
 
 /// Configuration for [`GeminiLiveClient`].
 #[derive(Debug, Clone)]
@@ -62,7 +77,7 @@ pub struct GeminiLiveClient {
     api_key: SecretKey,
     runtime: Handle,
     cancel: Option<watch::Receiver<bool>>,
-    socket: AsyncMutex<Option<LiveSocket>>,
+    session: AsyncMutex<Option<LiveSession>>,
 }
 
 impl std::fmt::Debug for GeminiLiveClient {
@@ -83,7 +98,7 @@ impl GeminiLiveClient {
             api_key,
             runtime,
             cancel: None,
-            socket: AsyncMutex::new(None),
+            session: AsyncMutex::new(None),
         }
     }
 
@@ -127,30 +142,37 @@ impl GeminiLiveClient {
     }
 
     async fn exchange_turn(&self, request: &TurnRequest) -> Result<TurnResponse, PortError> {
-        let mut guard = self.socket.lock().await;
-        if guard.is_none() {
-            *guard = Some(self.connect_and_setup().await?);
-        }
-        let Some(ws) = guard.as_mut() else {
-            return Err(PortError::new("gemini_live", "WebSocket slot empty"));
+        // Take ownership out of the mutex before any `.await` on socket I/O so dropping this
+        // future on cancellation or timeout automatically closes the dirty socket and forces
+        // a clean reconnect on the next turn.
+        let mut live = {
+            let mut guard = self.session.lock().await;
+            guard.take()
+        };
+        let mut live_session = match live.take() {
+            Some(existing) => existing,
+            None => self.connect_and_setup().await?,
         };
 
-        let media_frame = build_live_media_chunk_message(request);
-        let turn_frame = build_live_client_content_message(request);
-        let send_res = send_json_frames(ws, &[media_frame, turn_frame]).await;
-        if let Err(err) = send_res {
-            *guard = None;
-            return Err(err);
+        let mut outgoing = Vec::with_capacity(3);
+        if !live_session.pending_calls.is_empty() {
+            let pending = std::mem::take(&mut live_session.pending_calls);
+            outgoing.push(build_live_tool_response_message(&pending, &request.history));
         }
+        outgoing.push(build_live_media_chunk_message(request));
+        outgoing.push(build_live_client_content_message(request));
 
-        let read_res = read_live_turn_response(ws).await;
-        if read_res.is_err() {
-            *guard = None;
-        }
-        read_res
+        send_json_frames(&mut live_session.ws, &outgoing, self.api_key.expose()).await?;
+        let (response, new_pending) =
+            read_live_turn_response(&mut live_session.ws, self.api_key.expose()).await?;
+        live_session.pending_calls = new_pending;
+
+        let mut guard = self.session.lock().await;
+        *guard = Some(live_session);
+        Ok(response)
     }
 
-    async fn connect_and_setup(&self) -> Result<LiveSocket, PortError> {
+    async fn connect_and_setup(&self) -> Result<LiveSession, PortError> {
         let mut req = self
             .config
             .ws_url
@@ -181,9 +203,12 @@ impl GeminiLiveClient {
         })?;
 
         let setup = build_live_setup_message(&self.config.model);
-        send_json_frames(&mut ws, &[setup]).await?;
-        wait_for_setup_complete(&mut ws).await?;
-        Ok(ws)
+        send_json_frames(&mut ws, &[setup], self.api_key.expose()).await?;
+        wait_for_setup_complete(&mut ws, self.api_key.expose()).await?;
+        Ok(LiveSession {
+            ws,
+            pending_calls: Vec::new(),
+        })
     }
 }
 
@@ -210,6 +235,8 @@ pub fn build_live_setup_message(model: &str) -> Value {
                 "parts": [{
                     "text": "You control a Wayland Linux desktop using normalized 0..=999 coordinates. \
                              Always include a short `intent` on every action. \
+                             For risky or irreversible actions (sending messages, deleting files, purchases, auth), \
+                             include `safety_decision: {\"decision\": \"require_confirmation\", \"explanation\": \"...\"}`. \
                              Use `annotate_screen` to highlight regions or ask clarifying questions."
                 }]
             },
@@ -248,19 +275,71 @@ pub fn build_live_client_content_message(request: &TurnRequest) -> Value {
     })
 }
 
-async fn send_json_frames(ws: &mut LiveSocket, frames: &[Value]) -> Result<(), PortError> {
+fn build_live_tool_response_message(
+    pending: &[PendingToolCall],
+    history: &[ActionHistoryEntry],
+) -> Value {
+    let responses: Vec<Value> = pending
+        .iter()
+        .map(|call| {
+            let matched = history
+                .iter()
+                .rev()
+                .find(|entry| entry.call_id.as_deref() == Some(call.id.as_str()));
+            let (status, ack) = match matched {
+                Some(entry) => (status_label(entry.status), entry.safety_acknowledged),
+                None if call.name == "annotate_screen" => ("rendered", false),
+                None => ("acknowledged", false),
+            };
+            let mut resp = json!({ "status": status });
+            if ack && let Some(obj) = resp.as_object_mut() {
+                obj.insert("safety_acknowledgement".into(), Value::Bool(true));
+            }
+            json!({
+                "id": call.id,
+                "name": call.name,
+                "response": resp,
+            })
+        })
+        .collect();
+    json!({
+        "toolResponse": {
+            "functionResponses": responses
+        }
+    })
+}
+
+const fn status_label(status: ActionExecutionStatus) -> &'static str {
+    match status {
+        ActionExecutionStatus::Executed => "executed",
+        ActionExecutionStatus::Previewed => "previewed_dry_run",
+        ActionExecutionStatus::Denied => "denied_by_user",
+    }
+}
+
+async fn send_json_frames(
+    ws: &mut LiveSocket,
+    frames: &[Value],
+    secret: &str,
+) -> Result<(), PortError> {
     for frame in frames {
         ws.send(Message::Text(frame.to_string().into()))
             .await
             .map_err(|err| {
-                PortError::new("gemini_live", format!("WebSocket send failed: {err}"))
+                PortError::new(
+                    "gemini_live",
+                    format!(
+                        "WebSocket send failed: {}",
+                        redact_secret(&err.to_string(), secret)
+                    ),
+                )
             })?;
     }
     Ok(())
 }
 
-async fn wait_for_setup_complete(ws: &mut LiveSocket) -> Result<(), PortError> {
-    while let Some(msg) = read_next_json_message(ws).await? {
+async fn wait_for_setup_complete(ws: &mut LiveSocket, secret: &str) -> Result<(), PortError> {
+    while let Some(msg) = read_next_json_message(ws, secret).await? {
         if msg.get("setupComplete").is_some() {
             return Ok(());
         }
@@ -271,17 +350,23 @@ async fn wait_for_setup_complete(ws: &mut LiveSocket) -> Result<(), PortError> {
     ))
 }
 
-async fn read_live_turn_response(ws: &mut LiveSocket) -> Result<TurnResponse, PortError> {
+async fn read_live_turn_response(
+    ws: &mut LiveSocket,
+    secret: &str,
+) -> Result<(TurnResponse, Vec<PendingToolCall>), PortError> {
     let mut response = TurnResponse::default();
-    let mut text_parts = Vec::new();
+    let mut text_buffer = String::new();
+    let mut pending_calls = Vec::new();
 
-    while let Some(msg) = read_next_json_message(ws).await? {
-        let done = apply_live_server_message(&msg, &mut response, &mut text_parts)?;
+    while let Some(msg) = read_next_json_message(ws, secret).await? {
+        let done =
+            apply_live_server_message(&msg, &mut response, &mut text_buffer, &mut pending_calls)?;
         if done {
-            if !text_parts.is_empty() {
-                response.message = Some(text_parts.join(" "));
+            let trimmed = text_buffer.trim();
+            if !trimmed.is_empty() {
+                response.message = Some(trimmed.to_owned());
             }
-            return Ok(response);
+            return Ok((response, pending_calls));
         }
     }
     Err(PortError::new(
@@ -290,10 +375,19 @@ async fn read_live_turn_response(ws: &mut LiveSocket) -> Result<TurnResponse, Po
     ))
 }
 
-async fn read_next_json_message(ws: &mut LiveSocket) -> Result<Option<Value>, PortError> {
+async fn read_next_json_message(
+    ws: &mut LiveSocket,
+    secret: &str,
+) -> Result<Option<Value>, PortError> {
     while let Some(frame) = ws.next().await {
         let msg = frame.map_err(|err| {
-            PortError::new("gemini_live", format!("WebSocket read failed: {err}"))
+            PortError::new(
+                "gemini_live",
+                format!(
+                    "WebSocket read failed: {}",
+                    redact_secret(&err.to_string(), secret)
+                ),
+            )
         })?;
         match msg {
             Message::Text(text) => {
@@ -315,17 +409,21 @@ async fn read_next_json_message(ws: &mut LiveSocket) -> Result<Option<Value>, Po
     Ok(None)
 }
 
-/// Applies one decoded Gemini Live server JSON message to `response`, returning `true` when the
-/// turn is ready for dispatch (`toolCall` received or `serverContent.turnComplete == true`).
-///
-/// # Errors
-///
-/// Returns [`PortError`] if a tool call has invalid coordinates or missing arguments.
-pub fn apply_live_server_message(
+fn apply_live_server_message(
     msg: &Value,
     response: &mut TurnResponse,
-    text_parts: &mut Vec<String>,
+    text_buffer: &mut String,
+    pending_calls: &mut Vec<PendingToolCall>,
 ) -> Result<bool, PortError> {
+    if let Some(cancelled_ids) = msg
+        .pointer("/toolCallCancellation/ids")
+        .and_then(Value::as_array)
+    {
+        let ids: Vec<&str> = cancelled_ids.iter().filter_map(Value::as_str).collect();
+        pending_calls.retain(|call| !ids.contains(&call.id.as_str()));
+        return Ok(false);
+    }
+
     if let Some(calls) = msg
         .pointer("/toolCall/functionCalls")
         .and_then(Value::as_array)
@@ -335,6 +433,12 @@ pub fn apply_live_server_message(
             let id = call.get("id").and_then(Value::as_str);
             let args = call.get("args").cloned().unwrap_or(Value::Null);
             apply_tool_call(id, name, &args, response)?;
+            if let Some(call_id) = id {
+                pending_calls.push(PendingToolCall {
+                    id: call_id.to_owned(),
+                    name: name.to_owned(),
+                });
+            }
         }
         return Ok(true);
     }
@@ -344,10 +448,8 @@ pub fn apply_live_server_message(
         .and_then(Value::as_array)
     {
         for part in parts {
-            if let Some(text) = part.get("text").and_then(Value::as_str)
-                && !text.trim().is_empty()
-            {
-                text_parts.push(text.trim().to_owned());
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                text_buffer.push_str(text);
             }
         }
     }

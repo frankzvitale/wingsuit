@@ -204,6 +204,8 @@ pub fn build_openai_chat_request_body(request: &TurnRequest, model: &str) -> Val
                 "content": "You control a Wayland Linux desktop using normalized 0..=999 coordinates \
                             where (0,0) is top-left and (999,999) is bottom-right. \
                             Always include a short `intent` on every tool call. \
+                            For risky or irreversible actions (sending messages, deleting files, purchases, auth), \
+                            include `safety_decision: {\"decision\": \"require_confirmation\", \"explanation\": \"...\"}`. \
                             Use `annotate_screen` to highlight regions or ask clarifying questions."
             },
             {
@@ -272,7 +274,7 @@ struct ChatChoice {
 struct ChatMessage {
     content: Option<String>,
     #[serde(default)]
-    tool_calls: Vec<ChatToolCall>,
+    tool_calls: Option<Vec<ChatToolCall>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -308,7 +310,7 @@ pub fn parse_openai_chat_response(raw_json: &str) -> Result<TurnResponse, PortEr
         response.message = Some(text.trim().to_owned());
     }
 
-    for call in message.tool_calls {
+    for call in message.tool_calls.unwrap_or_default() {
         let args = decode_tool_arguments(call.function.arguments)?;
         apply_tool_call(
             call.id.as_deref(),
@@ -335,18 +337,20 @@ fn decode_tool_arguments(raw: Value) -> Result<Value, PortError> {
 fn format_status_error(status: reqwest::StatusCode, body: &str, secret: &str) -> PortError {
     let code = status.as_u16();
     let detail = serde_json::from_str::<Value>(body).ok().and_then(|val| {
-        val.pointer("/error/message")
+        let raw = val
+            .pointer("/error/message")
+            .or_else(|| val.pointer("/error"))
+            .or_else(|| val.pointer("/detail"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|msg| !msg.is_empty())
-            .map(|msg| {
-                let clean: String = msg
-                    .chars()
-                    .map(|ch| if ch.is_control() { ' ' } else { ch })
-                    .take(MAX_API_ERROR_CHARS)
-                    .collect();
-                redact_secret(&clean, secret)
-            })
+            .filter(|msg| !msg.is_empty())?;
+        let redacted = redact_secret(raw, secret);
+        let clean: String = redacted
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .take(MAX_API_ERROR_CHARS)
+            .collect();
+        Some(clean)
     });
     match detail {
         Some(msg) => PortError::new(

@@ -20,8 +20,8 @@ use wingsuit_core::{
 };
 
 use crate::inference::gemini::{
-    DEFAULT_GEMINI_BASE_URL, ensure_rustls_provider, extract_gemini_error_message,
-    format_reqwest_error, race_cancel, redact_secret,
+    DEFAULT_GEMINI_BASE_URL, ensure_rustls_provider, extract_gemini_error_message_redacted,
+    format_reqwest_error, race_cancel,
 };
 use crate::inference::secret::SecretKey;
 
@@ -195,18 +195,17 @@ impl GeminiDecisionMonitor {
         );
         if !status.is_success() {
             let code = status.as_u16();
-            return Err(match extract_gemini_error_message(&body) {
-                Some(detail) => PortError::new(
-                    "decision",
-                    format!(
-                        "HTTP {code} from Gemini Decisions API: {}",
-                        redact_secret(&detail, self.api_key.expose())
+            return Err(
+                match extract_gemini_error_message_redacted(&body, self.api_key.expose()) {
+                    Some(detail) => PortError::new(
+                        "decision",
+                        format!("HTTP {code} from Gemini Decisions API: {detail}"),
                     ),
-                ),
-                None => {
-                    PortError::new("decision", format!("HTTP {code} from Gemini Decisions API"))
-                }
-            });
+                    None => {
+                        PortError::new("decision", format!("HTTP {code} from Gemini Decisions API"))
+                    }
+                },
+            );
         }
         Ok(body)
     }
@@ -250,7 +249,10 @@ pub fn build_safety_decision_payload(model: &str, frame: &Frame, step: &Proposed
             },
             {
                 "type": "text",
-                "text": format!("Proposed desktop action intent: {}", step.intent)
+                "text": format!(
+                    "Proposed desktop action: {:?}\nStated intent: {}",
+                    step.action, step.intent
+                )
             }
         ],
         "questions": {
@@ -315,8 +317,10 @@ pub fn parse_safety_assessment(
     raw_json: &str,
     threshold: f64,
 ) -> Result<VisualSafetyAssessment, PortError> {
-    let high_risk = parse_noul_probability(raw_json, "is_high_risk")?;
-    let injection = parse_noul_probability(raw_json, "is_prompt_injection")?;
+    let parsed: DecisionsResponse = serde_json::from_str(raw_json)
+        .map_err(|err| PortError::new("decision", format!("invalid Decisions JSON: {err}")))?;
+    let high_risk = extract_noul_answer(&parsed, "is_high_risk")?;
+    let injection = extract_noul_answer(&parsed, "is_prompt_injection")?;
     let reason = if injection >= threshold {
         Some(format!(
             "visual prompt-injection risk detected by System-1 monitor (p={injection:.2})"
@@ -334,6 +338,21 @@ pub fn parse_safety_assessment(
         require_confirmation: reason.is_some(),
         reason,
     })
+}
+
+fn extract_noul_answer(parsed: &DecisionsResponse, key: &str) -> Result<f64, PortError> {
+    let score = parsed
+        .answers
+        .get(key)
+        .and_then(|ans| ans.get("noul"))
+        .and_then(Value::as_f64)
+        .ok_or_else(|| {
+            PortError::new(
+                "decision",
+                format!("Decisions response missing numeric `noul` answer for `{key}`"),
+            )
+        })?;
+    Ok(score.clamp(0.0, 1.0))
 }
 
 /// Decorator pairing any [`InferenceBackend`] with parallel System-1 visual safety monitoring

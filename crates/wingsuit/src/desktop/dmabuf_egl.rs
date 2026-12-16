@@ -537,9 +537,9 @@ impl EglDmaBufImporter {
         out_rgba.resize(byte_len, 0);
 
         let gl = &self.pipeline.gl;
-        // SAFETY: `self.session.make_current()` succeeded in `import_and_read_rgba`, `image` is a
-        // live `EGLImage`, the FBO attachment is complete for `width x height`, and `out_rgba` has
-        // exact length `width * height * 4`.
+        // SAFETY: `self.session.make_current()` succeeded in `import_and_read_rgba_scaled`, `image`
+        // is a live `EGLImage`, the FBO attachment is complete for `width x height`, and `out_rgba`
+        // has exact length `width * height * 4`.
         let gl_err = unsafe {
             let _ = gl.get_error();
             gl.bind_framebuffer(glow::FRAMEBUFFER, self.pipeline.fbo);

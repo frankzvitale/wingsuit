@@ -28,16 +28,17 @@ pub fn scaled_capture_dimensions(width: u32, height: u32, max_long_edge: u32) ->
         return (width, height);
     }
 
+    let target_long = max_long_edge & !1;
     let (dst_w, dst_h) = if width >= height {
         let scaled_h = u64::from(height)
-            .saturating_mul(u64::from(max_long_edge))
+            .saturating_mul(u64::from(target_long))
             .div_ceil(u64::from(width));
-        (max_long_edge, round_even_dim(scaled_h))
+        (target_long, round_even_dim(scaled_h))
     } else {
         let scaled_w = u64::from(width)
-            .saturating_mul(u64::from(max_long_edge))
+            .saturating_mul(u64::from(target_long))
             .div_ceil(u64::from(height));
-        (round_even_dim(scaled_w), max_long_edge)
+        (round_even_dim(scaled_w), target_long)
     };
     (dst_w.max(2), dst_h.max(2))
 }
