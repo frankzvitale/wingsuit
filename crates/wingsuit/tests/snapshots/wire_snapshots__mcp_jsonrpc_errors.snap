@@ -1,0 +1,38 @@
+---
+source: crates/wingsuit/tests/wire_snapshots.rs
+expression: "json!({\n    \"parse_error\": parse_error, \"invalid_request\": invalid_request,\n    \"method_not_found\": method_not_found, \"invalid_params\": invalid_params,\n})"
+---
+{
+  "invalid_params": {
+    "error": {
+      "code": -32602,
+      "message": "unknown tool `no_such_tool`"
+    },
+    "id": 3,
+    "jsonrpc": "2.0"
+  },
+  "invalid_request": {
+    "error": {
+      "code": -32600,
+      "message": "jsonrpc field must be \"2.0\""
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "method_not_found": {
+    "error": {
+      "code": -32601,
+      "message": "unknown MCP method `unknown/method`"
+    },
+    "id": 2,
+    "jsonrpc": "2.0"
+  },
+  "parse_error": {
+    "error": {
+      "code": -32700,
+      "message": "invalid JSON: key must be a string at line 1 column 2"
+    },
+    "id": null,
+    "jsonrpc": "2.0"
+  }
+}

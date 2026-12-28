@@ -1,0 +1,17 @@
+---
+source: crates/wingsuit/tests/wire_snapshots.rs
+expression: denied
+---
+{
+  "id": 14,
+  "jsonrpc": "2.0",
+  "result": {
+    "content": [
+      {
+        "text": "{\"outcome\":{\"kind\":\"blocked\",\"reason\":\"Financial transfer\"},\"session\":{\"arming_mode\":\"Armed\",\"history_len\":2,\"pause_reason\":null,\"pending_confirmation\":null,\"phase\":\"idle\"}}",
+        "type": "text"
+      }
+    ],
+    "isError": false
+  }
+}

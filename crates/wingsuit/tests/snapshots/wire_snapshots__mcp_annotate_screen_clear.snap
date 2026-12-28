@@ -1,0 +1,17 @@
+---
+source: crates/wingsuit/tests/wire_snapshots.rs
+expression: annotate_clear
+---
+{
+  "id": 21,
+  "jsonrpc": "2.0",
+  "result": {
+    "content": [
+      {
+        "text": "{\"cleared\":true}",
+        "type": "text"
+      }
+    ],
+    "isError": false
+  }
+}

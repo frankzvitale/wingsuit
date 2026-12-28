@@ -40,5 +40,13 @@ wayland-protocols-wlr.workspace = true
 wingsuit-core.workspace = true
 xkbcommon.workspace = true
 
+[dev-dependencies]
+divan.workspace = true
+insta.workspace = true
+
+[[bench]]
+name = "hot_paths"
+harness = false
+
 [lints]
 workspace = true

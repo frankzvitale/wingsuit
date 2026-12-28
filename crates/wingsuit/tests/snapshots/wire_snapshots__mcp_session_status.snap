@@ -1,0 +1,17 @@
+---
+source: crates/wingsuit/tests/wire_snapshots.rs
+expression: status
+---
+{
+  "id": 22,
+  "jsonrpc": "2.0",
+  "result": {
+    "content": [
+      {
+        "text": "{\"arming_mode\":\"Armed\",\"history_len\":0,\"pause_reason\":null,\"pending_confirmation\":null,\"phase\":\"idle\"}",
+        "type": "text"
+      }
+    ],
+    "isError": false
+  }
+}

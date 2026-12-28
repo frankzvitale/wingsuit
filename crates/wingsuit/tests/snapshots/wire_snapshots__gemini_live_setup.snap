@@ -1,0 +1,384 @@
+---
+source: crates/wingsuit/tests/wire_snapshots.rs
+expression: setup
+---
+{
+  "setup": {
+    "generationConfig": {
+      "responseModalities": [
+        "TEXT"
+      ]
+    },
+    "model": "models/gemini-4-live",
+    "systemInstruction": {
+      "parts": [
+        {
+          "text": "You control a Wayland Linux desktop using normalized 0..=999 coordinates. Always include a short `intent` on every action. For risky or irreversible actions (sending messages, deleting files, purchases, auth), include `safety_decision: {\"decision\": \"require_confirmation\", \"explanation\": \"...\"}`. Use `annotate_screen` to highlight regions or ask clarifying questions."
+        }
+      ]
+    },
+    "tools": [
+      {
+        "functionDeclarations": [
+          {
+            "description": "Click the mouse at normalized 0..=999 coordinates.",
+            "name": "click_at",
+            "parameters": {
+              "properties": {
+                "button": {
+                  "enum": [
+                    "left",
+                    "right",
+                    "middle"
+                  ],
+                  "type": "STRING"
+                },
+                "intent": {
+                  "type": "STRING"
+                },
+                "safety_decision": {
+                  "description": "Optional safety classification when an action is risky or irreversible.",
+                  "properties": {
+                    "decision": {
+                      "enum": [
+                        "regular",
+                        "require_confirmation",
+                        "blocked"
+                      ],
+                      "type": "STRING"
+                    },
+                    "explanation": {
+                      "type": "STRING"
+                    }
+                  },
+                  "type": "OBJECT"
+                },
+                "x": {
+                  "type": "INTEGER"
+                },
+                "y": {
+                  "type": "INTEGER"
+                }
+              },
+              "required": [
+                "x",
+                "y",
+                "intent"
+              ],
+              "type": "OBJECT"
+            }
+          },
+          {
+            "description": "Double-click the mouse at normalized 0..=999 coordinates.",
+            "name": "double_click_at",
+            "parameters": {
+              "properties": {
+                "button": {
+                  "enum": [
+                    "left",
+                    "right",
+                    "middle"
+                  ],
+                  "type": "STRING"
+                },
+                "intent": {
+                  "type": "STRING"
+                },
+                "safety_decision": {
+                  "description": "Optional safety classification when an action is risky or irreversible.",
+                  "properties": {
+                    "decision": {
+                      "enum": [
+                        "regular",
+                        "require_confirmation",
+                        "blocked"
+                      ],
+                      "type": "STRING"
+                    },
+                    "explanation": {
+                      "type": "STRING"
+                    }
+                  },
+                  "type": "OBJECT"
+                },
+                "x": {
+                  "type": "INTEGER"
+                },
+                "y": {
+                  "type": "INTEGER"
+                }
+              },
+              "required": [
+                "x",
+                "y",
+                "intent"
+              ],
+              "type": "OBJECT"
+            }
+          },
+          {
+            "description": "Move the pointer to normalized 0..=999 coordinates without clicking.",
+            "name": "hover_at",
+            "parameters": {
+              "properties": {
+                "intent": {
+                  "type": "STRING"
+                },
+                "x": {
+                  "type": "INTEGER"
+                },
+                "y": {
+                  "type": "INTEGER"
+                }
+              },
+              "required": [
+                "x",
+                "y",
+                "intent"
+              ],
+              "type": "OBJECT"
+            }
+          },
+          {
+            "description": "Drag from (x, y) to (destination_x, destination_y) in 0..=999 coordinates.",
+            "name": "drag_and_drop",
+            "parameters": {
+              "properties": {
+                "button": {
+                  "enum": [
+                    "left",
+                    "right",
+                    "middle"
+                  ],
+                  "type": "STRING"
+                },
+                "destination_x": {
+                  "type": "INTEGER"
+                },
+                "destination_y": {
+                  "type": "INTEGER"
+                },
+                "intent": {
+                  "type": "STRING"
+                },
+                "safety_decision": {
+                  "description": "Optional safety classification when an action is risky or irreversible.",
+                  "properties": {
+                    "decision": {
+                      "enum": [
+                        "regular",
+                        "require_confirmation",
+                        "blocked"
+                      ],
+                      "type": "STRING"
+                    },
+                    "explanation": {
+                      "type": "STRING"
+                    }
+                  },
+                  "type": "OBJECT"
+                },
+                "x": {
+                  "type": "INTEGER"
+                },
+                "y": {
+                  "type": "INTEGER"
+                }
+              },
+              "required": [
+                "x",
+                "y",
+                "destination_x",
+                "destination_y",
+                "intent"
+              ],
+              "type": "OBJECT"
+            }
+          },
+          {
+            "description": "Scroll at normalized 0..=999 coordinates.",
+            "name": "scroll_at",
+            "parameters": {
+              "properties": {
+                "direction": {
+                  "enum": [
+                    "up",
+                    "down",
+                    "left",
+                    "right"
+                  ],
+                  "type": "STRING"
+                },
+                "intent": {
+                  "type": "STRING"
+                },
+                "magnitude": {
+                  "type": "INTEGER"
+                },
+                "x": {
+                  "type": "INTEGER"
+                },
+                "y": {
+                  "type": "INTEGER"
+                }
+              },
+              "required": [
+                "direction",
+                "intent"
+              ],
+              "type": "OBJECT"
+            }
+          },
+          {
+            "description": "Optionally click (x, y) then type text, optionally pressing Enter.",
+            "name": "type_text_at",
+            "parameters": {
+              "properties": {
+                "intent": {
+                  "type": "STRING"
+                },
+                "press_enter": {
+                  "type": "BOOLEAN"
+                },
+                "safety_decision": {
+                  "description": "Optional safety classification when an action is risky or irreversible.",
+                  "properties": {
+                    "decision": {
+                      "enum": [
+                        "regular",
+                        "require_confirmation",
+                        "blocked"
+                      ],
+                      "type": "STRING"
+                    },
+                    "explanation": {
+                      "type": "STRING"
+                    }
+                  },
+                  "type": "OBJECT"
+                },
+                "text": {
+                  "type": "STRING"
+                },
+                "x": {
+                  "type": "INTEGER"
+                },
+                "y": {
+                  "type": "INTEGER"
+                }
+              },
+              "required": [
+                "text",
+                "intent"
+              ],
+              "type": "OBJECT"
+            }
+          },
+          {
+            "description": "Press a key chord such as `Control+c`, `Return`, or `Alt+Tab`.",
+            "name": "key_combination",
+            "parameters": {
+              "properties": {
+                "intent": {
+                  "type": "STRING"
+                },
+                "keys": {
+                  "type": "STRING"
+                },
+                "safety_decision": {
+                  "description": "Optional safety classification when an action is risky or irreversible.",
+                  "properties": {
+                    "decision": {
+                      "enum": [
+                        "regular",
+                        "require_confirmation",
+                        "blocked"
+                      ],
+                      "type": "STRING"
+                    },
+                    "explanation": {
+                      "type": "STRING"
+                    }
+                  },
+                  "type": "OBJECT"
+                }
+              },
+              "required": [
+                "keys",
+                "intent"
+              ],
+              "type": "OBJECT"
+            }
+          },
+          {
+            "description": "Pause briefly to allow UI transitions to settle.",
+            "name": "wait",
+            "parameters": {
+              "properties": {
+                "intent": {
+                  "type": "STRING"
+                },
+                "millis": {
+                  "type": "INTEGER"
+                }
+              },
+              "required": [
+                "millis",
+                "intent"
+              ],
+              "type": "OBJECT"
+            }
+          },
+          {
+            "description": "Draw a non-intrusive visual annotation or clarifying question on the user's overlay (0..=999 coordinates). Use left/top/right/bottom for highlight_box, x/y for pointer_callout, text for text_banner, and question for question_prompt.",
+            "name": "annotate_screen",
+            "parameters": {
+              "properties": {
+                "bottom": {
+                  "type": "INTEGER"
+                },
+                "kind": {
+                  "enum": [
+                    "highlight_box",
+                    "pointer_callout",
+                    "text_banner",
+                    "question_prompt"
+                  ],
+                  "type": "STRING"
+                },
+                "label": {
+                  "type": "STRING"
+                },
+                "left": {
+                  "type": "INTEGER"
+                },
+                "question": {
+                  "type": "STRING"
+                },
+                "right": {
+                  "type": "INTEGER"
+                },
+                "text": {
+                  "type": "STRING"
+                },
+                "top": {
+                  "type": "INTEGER"
+                },
+                "x": {
+                  "type": "INTEGER"
+                },
+                "y": {
+                  "type": "INTEGER"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "OBJECT"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

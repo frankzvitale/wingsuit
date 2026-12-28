@@ -1,0 +1,19 @@
+---
+source: crates/wingsuit/tests/wire_snapshots.rs
+expression: client_content
+---
+{
+  "clientContent": {
+    "turnComplete": true,
+    "turns": [
+      {
+        "parts": [
+          {
+            "text": "Recent local actions:\n- [executed] Click Send button\n\nCurrent instruction: finish sending"
+          }
+        ],
+        "role": "user"
+      }
+    ]
+  }
+}

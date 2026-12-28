@@ -194,6 +194,7 @@ in
         set -euo pipefail
         cd ${lib.escapeShellArg config.devenv.root}
         cargo clippy --workspace --all-targets -- -D warnings "$@"
+        cargo clippy --workspace --all-targets --features cuda -- -D warnings "$@"
       '';
     };
     rust-test = {

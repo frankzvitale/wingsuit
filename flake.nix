@@ -165,6 +165,13 @@
               cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
             }
           );
+          wingsuit-clippy-cuda = cpu.craneLib.cargoClippy (
+            workspaceArgs
+            // {
+              pname = "wingsuit-workspace-cuda";
+              cargoClippyExtraArgs = "--workspace --all-targets --features cuda -- -D warnings";
+            }
+          );
           wingsuit-nextest = cpu.craneLib.cargoNextest (
             workspaceArgs
             // {
