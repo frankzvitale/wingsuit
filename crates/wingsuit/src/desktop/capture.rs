@@ -4,8 +4,11 @@
 //! Keeps a reusable in-RAM pixel slot (swapped without full-frame copies on the DMA-BUF path)
 //! and encodes JPEG lazily only when [`ScreenCapture::next_frame`] is requested.
 
+use std::cell::RefCell;
 use std::io::Cursor;
 use std::os::fd::OwnedFd;
+use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -15,7 +18,7 @@ use ashpd::desktop::{
     CreateSessionOptions, PersistMode, Session as PortalSession,
     screencast::{
         CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
-        StartCastOptions,
+        StartCastOptions, Stream as PortalStream,
     },
 };
 use pipewire as pw;
@@ -31,7 +34,7 @@ use pw::spa::pod::serialize::PodSerializer;
 use pw::spa::pod::{ChoiceValue, Object, Pod, PodPropFlags, Property, PropertyFlags, Value};
 use pw::spa::sys as spa_sys;
 use pw::spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Id, Rectangle};
-use pw::stream::{Stream, StreamBox, StreamFlags, StreamState};
+use pw::stream::{Stream, StreamBox, StreamFlags, StreamListener, StreamState};
 use tracing::{debug, instrument, warn};
 use wingsuit_core::{Frame, PortError, ScreenCapture, ViewportPoint, ViewportRect};
 
@@ -42,6 +45,9 @@ use crate::desktop::dmabuf_egl::{
 use crate::desktop::frame_encode::{
     DEFAULT_JPEG_QUALITY, MAX_CAPTURE_LONG_EDGE, RawPixelFormat, encode_frame_jpeg,
     normalize_damage_rect, normalize_point,
+};
+use crate::desktop::restore_token::{
+    default_restore_token_path, load_restore_token, save_restore_token,
 };
 
 const FRAME_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -63,6 +69,7 @@ struct FrameSlot {
     closed: bool,
     error: Option<String>,
     damage_epoch: Arc<AtomicU64>,
+    shared_damage_epoch: Option<Arc<AtomicU64>>,
 }
 
 impl Default for FrameSlot {
@@ -73,6 +80,7 @@ impl Default for FrameSlot {
             closed: false,
             error: None,
             damage_epoch: Arc::new(AtomicU64::new(0)),
+            shared_damage_epoch: None,
         }
     }
 }
@@ -82,13 +90,13 @@ struct StreamFormatState {
     height: u32,
     pixel_format: RawPixelFormat,
     dmabuf_modifier: Option<u64>,
-    egl: Option<EglDmaBufImporter>,
+    egl: Option<Rc<RefCell<EglDmaBufImporter>>>,
     scratch_rgba: Vec<u8>,
     started_at: Instant,
 }
 
 impl StreamFormatState {
-    fn new(egl: Option<EglDmaBufImporter>) -> Self {
+    fn new(egl: Option<Rc<RefCell<EglDmaBufImporter>>>) -> Self {
         Self {
             width: 0,
             height: 0,
@@ -109,14 +117,85 @@ pub struct StreamGeometry {
     pub size: Option<(u32, u32)>,
 }
 
-/// Live `ScreenCapture` backed by `xdg-desktop-portal` `ScreenCast` and PipeWire.
-pub struct WaylandScreenCapture {
+trait StopSignal: Send + Sync {
+    fn signal(&mut self);
+}
+
+impl StopSignal for Option<pw::channel::Sender<()>> {
+    fn signal(&mut self) {
+        if let Some(tx) = self.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+trait CaptureSessionKeepalive: Send + Sync {}
+
+struct PipeWireSessionGuard<Q: StopSignal, S: Send + Sync> {
+    quit: Q,
+    worker: Option<JoinHandle<()>>,
+    _portal_session: S,
+}
+
+impl<Q: StopSignal, S: Send + Sync> CaptureSessionKeepalive for PipeWireSessionGuard<Q, S> {}
+
+impl<Q: StopSignal, S: Send + Sync> Drop for PipeWireSessionGuard<Q, S> {
+    fn drop(&mut self) {
+        self.quit.signal();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Live per-stream `ScreenCapture` handle backed by a shared PipeWire mainloop and portal session.
+pub struct CapturedStreamHandle {
     slot: Arc<(Mutex<FrameSlot>, Condvar)>,
     damage_epoch: Arc<AtomicU64>,
     stream_geometry: StreamGeometry,
-    quit_tx: Option<pw::channel::Sender<()>>,
-    worker: Option<JoinHandle<()>>,
-    _portal_session: PortalSession<Screencast>,
+    _session: Arc<dyn CaptureSessionKeepalive>,
+}
+
+impl std::fmt::Debug for CapturedStreamHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapturedStreamHandle")
+            .field("stream_geometry", &self.stream_geometry)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CapturedStreamHandle {
+    /// Returns a shared counter incremented whenever a new PipeWire desktop frame arrives on this stream.
+    #[must_use]
+    pub fn damage_epoch(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.damage_epoch)
+    }
+
+    /// Attaches or clears an external shared `damage_epoch` counter (e.g., `OutputPool`)
+    /// incremented whenever a PipeWire frame arrives on this stream.
+    pub fn attach_shared_damage_epoch(&self, shared: Option<Arc<AtomicU64>>) {
+        if let Ok(mut guard) = self.slot.0.lock() {
+            guard.shared_damage_epoch = shared;
+        }
+    }
+
+    /// Returns the portal-reported position and size of this `ScreenCast` stream.
+    #[must_use]
+    pub const fn stream_geometry(&self) -> StreamGeometry {
+        self.stream_geometry
+    }
+}
+
+impl ScreenCapture for CapturedStreamHandle {
+    #[instrument(skip_all)]
+    fn next_frame(&mut self) -> Result<Frame, PortError> {
+        read_or_wait_frame(&self.slot)
+    }
+}
+
+/// Live `ScreenCapture` backed by `xdg-desktop-portal` `ScreenCast` and PipeWire.
+pub struct WaylandScreenCapture {
+    handle: CapturedStreamHandle,
 }
 
 impl std::fmt::Debug for WaylandScreenCapture {
@@ -126,19 +205,8 @@ impl std::fmt::Debug for WaylandScreenCapture {
     }
 }
 
-impl Drop for WaylandScreenCapture {
-    fn drop(&mut self) {
-        if let Some(tx) = self.quit_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
 impl WaylandScreenCapture {
-    /// Opens an `xdg-desktop-portal` `ScreenCast` session asynchronously and starts the PipeWire thread.
+    /// Opens a single-monitor `xdg-desktop-portal` `ScreenCast` session asynchronously and starts the PipeWire thread.
     ///
     /// # Errors
     ///
@@ -146,106 +214,146 @@ impl WaylandScreenCapture {
     /// or the PipeWire worker thread cannot start.
     #[instrument(skip_all)]
     pub async fn connect() -> Result<Self, PortError> {
-        let (portal_session, node_id, stream_geometry, pw_fd) = open_portal_screencast().await?;
-        let initial_slot = FrameSlot::default();
-        let damage_epoch = Arc::clone(&initial_slot.damage_epoch);
-        let slot = Arc::new((Mutex::new(initial_slot), Condvar::new()));
-        let (quit_tx, quit_rx) = pw::channel::channel::<()>();
+        let cast = open_portal_screencast(false, None).await?;
+        let mut handles = spawn_pipewire_session(cast)?;
+        let handle = handles
+            .drain(..)
+            .next()
+            .ok_or_else(|| PortError::new("capture", "portal returned no PipeWire streams"))?;
+        Ok(Self { handle })
+    }
 
-        let worker_slot = Arc::clone(&slot);
-        let worker = thread::Builder::new()
-            .name("wingsuit-pipewire".into())
-            .spawn(move || {
-                if let Err(err) = run_pipewire_loop(pw_fd, node_id, &worker_slot, quit_rx) {
-                    publish_error(&worker_slot, err.to_string());
-                }
-            })
-            .map_err(|err| PortError::new("capture", format!("spawn pipewire thread: {err}")))?;
-
-        Ok(Self {
-            slot,
-            damage_epoch,
-            stream_geometry,
-            quit_tx: Some(quit_tx),
-            worker: Some(worker),
-            _portal_session: portal_session,
-        })
+    /// Opens a multi-monitor `xdg-desktop-portal` `ScreenCast` session (`set_multiple(true)`),
+    /// reusing and persisting the opaque `restore_token` in `$XDG_STATE_HOME`, and connects
+    /// one shared PipeWire mainloop across all returned [`CapturedStreamHandle`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if portal negotiation fails, the user cancels selection,
+    /// the portal returns no streams, or the PipeWire worker thread cannot start.
+    #[instrument(skip_all)]
+    pub async fn connect_multi() -> Result<Vec<CapturedStreamHandle>, PortError> {
+        let token_path = default_restore_token_path();
+        let saved_token = token_path.as_deref().and_then(load_restore_token);
+        let cast = open_portal_screencast(true, saved_token.as_deref()).await?;
+        persist_portal_restore_token(token_path.as_deref(), cast.restore_token.as_deref());
+        spawn_pipewire_session(cast)
     }
 
     /// Returns a shared counter incremented whenever a new PipeWire desktop frame arrives.
     #[must_use]
     pub fn damage_epoch(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.damage_epoch)
+        self.handle.damage_epoch()
     }
 
     /// Returns the portal-reported position and size of the selected `ScreenCast` stream.
     #[must_use]
     pub const fn stream_geometry(&self) -> StreamGeometry {
-        self.stream_geometry
+        self.handle.stream_geometry()
     }
 }
 
 impl ScreenCapture for WaylandScreenCapture {
     #[instrument(skip_all)]
     fn next_frame(&mut self) -> Result<Frame, PortError> {
-        let (lock, cvar) = &*self.slot;
-        let mut guard = lock
-            .lock()
-            .map_err(|_| PortError::new("capture", "frame slot lock poisoned"))?;
-
-        let deadline = Instant::now() + FRAME_WAIT_TIMEOUT;
-        while guard.raw.is_none() && !guard.closed {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(PortError::new(
-                    "capture",
-                    "timed out waiting for PipeWire desktop frame",
-                ));
-            }
-            let (next_guard, wait_res) = cvar
-                .wait_timeout(guard, remaining)
-                .map_err(|_| PortError::new("capture", "frame slot condvar poisoned"))?;
-            guard = next_guard;
-            if wait_res.timed_out() && guard.raw.is_none() {
-                return Err(PortError::new(
-                    "capture",
-                    "timed out waiting for PipeWire desktop frame",
-                ));
-            }
-        }
-
-        if let Some(raw) = guard.raw.as_ref() {
-            let encoded_bytes = encode_frame_jpeg(
-                &raw.bytes,
-                raw.width,
-                raw.height,
-                raw.stride,
-                raw.pixel_format,
-                DEFAULT_JPEG_QUALITY,
-            )?;
-            let frame = Frame {
-                width: raw.width,
-                height: raw.height,
-                timestamp_ms: raw.timestamp_ms,
-                encoded_bytes,
-                mime_type: "image/jpeg".into(),
-                cursor: raw.cursor,
-                damage: raw.damage.clone(),
-            };
-            guard.fresh = false;
-            return Ok(frame);
-        }
-
-        let reason = guard
-            .error
-            .clone()
-            .unwrap_or_else(|| "PipeWire capture stream closed".into());
-        Err(PortError::new("capture", reason))
+        self.handle.next_frame()
     }
 }
 
-async fn open_portal_screencast()
--> Result<(PortalSession<Screencast>, u32, StreamGeometry, OwnedFd), PortError> {
+fn read_or_wait_frame(slot: &Arc<(Mutex<FrameSlot>, Condvar)>) -> Result<Frame, PortError> {
+    let (lock, cvar) = &**slot;
+    let mut guard = lock
+        .lock()
+        .map_err(|_| PortError::new("capture", "frame slot lock poisoned"))?;
+
+    let deadline = Instant::now() + FRAME_WAIT_TIMEOUT;
+    while guard.raw.is_none() && !guard.closed {
+        guard = wait_next_frame(cvar, guard, deadline)?;
+    }
+
+    if let Some(raw) = guard.raw.as_ref() {
+        let frame = encode_raw_frame(raw)?;
+        guard.fresh = false;
+        return Ok(frame);
+    }
+
+    let reason = guard
+        .error
+        .clone()
+        .unwrap_or_else(|| "PipeWire capture stream closed".into());
+    Err(PortError::new("capture", reason))
+}
+
+fn wait_next_frame<'a>(
+    cvar: &Condvar,
+    guard: std::sync::MutexGuard<'a, FrameSlot>,
+    deadline: Instant,
+) -> Result<std::sync::MutexGuard<'a, FrameSlot>, PortError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(PortError::new(
+            "capture",
+            "timed out waiting for PipeWire desktop frame",
+        ));
+    }
+    let (next_guard, wait_res) = cvar
+        .wait_timeout(guard, remaining)
+        .map_err(|_| PortError::new("capture", "frame slot condvar poisoned"))?;
+    if wait_res.timed_out() && next_guard.raw.is_none() {
+        return Err(PortError::new(
+            "capture",
+            "timed out waiting for PipeWire desktop frame",
+        ));
+    }
+    Ok(next_guard)
+}
+
+fn encode_raw_frame(raw: &RawFrame) -> Result<Frame, PortError> {
+    let encoded_bytes = encode_frame_jpeg(
+        &raw.bytes,
+        raw.width,
+        raw.height,
+        raw.stride,
+        raw.pixel_format,
+        DEFAULT_JPEG_QUALITY,
+    )?;
+    Ok(Frame {
+        width: raw.width,
+        height: raw.height,
+        timestamp_ms: raw.timestamp_ms,
+        encoded_bytes,
+        mime_type: "image/jpeg".into(),
+        cursor: raw.cursor,
+        damage: raw.damage.clone(),
+    })
+}
+
+struct PortalStreamTarget {
+    node_id: u32,
+    geometry: StreamGeometry,
+}
+
+struct PortalCastSession {
+    session: PortalSession<Screencast>,
+    targets: Vec<PortalStreamTarget>,
+    pw_fd: OwnedFd,
+    restore_token: Option<String>,
+}
+
+struct WorkerStreamTarget {
+    node_id: u32,
+    slot: Arc<(Mutex<FrameSlot>, Condvar)>,
+}
+
+struct ActivePipeWireStream<'c> {
+    _listener: StreamListener<StreamFormatState>,
+    _stream: StreamBox<'c>,
+}
+
+async fn open_portal_screencast(
+    multiple: bool,
+    restore_token: Option<&str>,
+) -> Result<PortalCastSession, PortError> {
     let proxy = Screencast::new()
         .await
         .map_err(|err| PortError::new("capture", format!("ScreenCast portal init: {err}")))?;
@@ -254,15 +362,15 @@ async fn open_portal_screencast()
         .await
         .map_err(|err| PortError::new("capture", format!("create_session failed: {err}")))?;
 
+    let options = SelectSourcesOptions::default()
+        .set_cursor_mode(CursorMode::METADATA)
+        .set_sources(SourceType::MONITOR)
+        .set_multiple(multiple)
+        .set_persist_mode(PersistMode::Application)
+        .set_restore_token(restore_token);
+
     proxy
-        .select_sources(
-            &session,
-            SelectSourcesOptions::default()
-                .set_cursor_mode(CursorMode::METADATA)
-                .set_sources(SourceType::MONITOR)
-                .set_multiple(false)
-                .set_persist_mode(PersistMode::Application),
-        )
+        .select_sources(&session, options)
         .await
         .map_err(|err| PortError::new("capture", format!("select_sources failed: {err}")))?;
 
@@ -273,33 +381,115 @@ async fn open_portal_screencast()
         .response()
         .map_err(|err| PortError::new("capture", format!("ScreenCast cancelled: {err}")))?;
 
-    let stream = response
-        .streams()
-        .first()
-        .ok_or_else(|| PortError::new("capture", "portal returned no PipeWire streams"))?;
-    let node_id = stream.pipe_wire_node_id();
-    let stream_size = stream.size().and_then(|(w, h)| {
-        let w = u32::try_from(w).ok()?;
-        let h = u32::try_from(h).ok()?;
-        (w > 0 && h > 0).then_some((w, h))
-    });
-    let stream_geometry = StreamGeometry {
-        position: stream.position(),
-        size: stream_size,
-    };
-
+    let targets = extract_stream_targets(response.streams())?;
+    let next_token = response.restore_token().map(str::to_owned);
     let pw_fd = proxy
         .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
         .await
         .map_err(|err| PortError::new("capture", format!("open_pipe_wire_remote failed: {err}")))?;
 
-    Ok((session, node_id, stream_geometry, pw_fd))
+    Ok(PortalCastSession {
+        session,
+        targets,
+        pw_fd,
+        restore_token: next_token,
+    })
+}
+
+fn extract_stream_targets(streams: &[PortalStream]) -> Result<Vec<PortalStreamTarget>, PortError> {
+    if streams.is_empty() {
+        return Err(PortError::new(
+            "capture",
+            "portal returned no PipeWire streams",
+        ));
+    }
+    Ok(streams.iter().map(stream_to_target).collect())
+}
+
+fn stream_to_target(stream: &PortalStream) -> PortalStreamTarget {
+    let stream_size = stream.size().and_then(|(w, h)| {
+        let w = u32::try_from(w).ok()?;
+        let h = u32::try_from(h).ok()?;
+        (w > 0 && h > 0).then_some((w, h))
+    });
+    PortalStreamTarget {
+        node_id: stream.pipe_wire_node_id(),
+        geometry: StreamGeometry {
+            position: stream.position(),
+            size: stream_size,
+        },
+    }
+}
+
+fn persist_portal_restore_token(path: Option<&Path>, token: Option<&str>) {
+    let (Some(path), Some(token)) = (path, token) else {
+        return;
+    };
+    if let Err(err) = save_restore_token(path, token) {
+        warn!(error = %err, "failed to persist ScreenCast restore token");
+    }
+}
+
+fn spawn_pipewire_session(cast: PortalCastSession) -> Result<Vec<CapturedStreamHandle>, PortError> {
+    let mut worker_targets = Vec::with_capacity(cast.targets.len());
+    let mut all_slots = Vec::with_capacity(cast.targets.len());
+    let mut handle_parts = Vec::with_capacity(cast.targets.len());
+
+    for target in cast.targets {
+        let initial_slot = FrameSlot::default();
+        let damage_epoch = Arc::clone(&initial_slot.damage_epoch);
+        let slot = Arc::new((Mutex::new(initial_slot), Condvar::new()));
+        worker_targets.push(WorkerStreamTarget {
+            node_id: target.node_id,
+            slot: Arc::clone(&slot),
+        });
+        all_slots.push(Arc::clone(&slot));
+        handle_parts.push((slot, damage_epoch, target.geometry));
+    }
+
+    let (quit_tx, quit_rx) = pw::channel::channel::<()>();
+    let pw_fd = cast.pw_fd;
+    let worker = thread::Builder::new()
+        .name("wingsuit-pipewire".into())
+        .spawn(move || {
+            if let Err(err) = run_pipewire_loop(pw_fd, &worker_targets, quit_rx) {
+                publish_error_all(&all_slots, &err.to_string());
+            }
+        })
+        .map_err(|err| PortError::new("capture", format!("spawn pipewire thread: {err}")))?;
+
+    let session_guard: Arc<dyn CaptureSessionKeepalive> = Arc::new(PipeWireSessionGuard {
+        quit: Some(quit_tx),
+        worker: Some(worker),
+        _portal_session: cast.session,
+    });
+
+    Ok(handle_parts
+        .into_iter()
+        .map(
+            |(slot, damage_epoch, stream_geometry)| CapturedStreamHandle {
+                slot,
+                damage_epoch,
+                stream_geometry,
+                _session: Arc::clone(&session_guard),
+            },
+        )
+        .collect())
+}
+
+fn init_shared_egl() -> Option<Rc<RefCell<EglDmaBufImporter>>> {
+    match EglDmaBufImporter::try_new() {
+        Ok(importer) => Some(Rc::new(RefCell::new(importer))),
+        Err(err) => {
+            debug!(error = %err, "EGL DMA-BUF unavailable; negotiating MemFd-only PipeWire stream");
+            None
+        }
+    }
 }
 
 fn run_pipewire_loop(
     pw_fd: OwnedFd,
-    node_id: u32,
-    slot: &Arc<(Mutex<FrameSlot>, Condvar)>,
+    targets: &[WorkerStreamTarget],
     quit_rx: pw::channel::Receiver<()>,
 ) -> Result<(), PortError> {
     pw::init();
@@ -312,9 +502,45 @@ fn run_pipewire_loop(
         .connect_fd(pw_fd, None)
         .map_err(|err| PortError::new("capture", format!("PipeWire connect_fd: {err}")))?;
 
+    let egl = init_shared_egl();
+    let format_pod_bytes = {
+        let egl_borrow = egl.as_ref().and_then(|cell| cell.try_borrow().ok());
+        build_initial_format_pods(egl_borrow.as_deref())?
+    };
+
+    let mut active_streams = Vec::with_capacity(targets.len());
+    for (index, target) in targets.iter().enumerate() {
+        active_streams.push(connect_pipewire_stream(
+            &core,
+            index,
+            target,
+            egl.clone(),
+            &format_pod_bytes,
+        )?);
+    }
+
+    let loop_weak = mainloop.downgrade();
+    let _quit_watch = quit_rx.attach(mainloop.loop_(), move |()| {
+        if let Some(ml) = loop_weak.upgrade() {
+            ml.quit();
+        }
+    });
+
+    mainloop.run();
+    Ok(())
+}
+
+fn connect_pipewire_stream<'c>(
+    core: &'c pw::core::Core,
+    index: usize,
+    target: &WorkerStreamTarget,
+    egl: Option<Rc<RefCell<EglDmaBufImporter>>>,
+    format_pod_bytes: &[Vec<u8>],
+) -> Result<ActivePipeWireStream<'c>, PortError> {
+    let stream_name = format!("wingsuit-capture-{index}");
     let stream = StreamBox::new(
-        &core,
-        "wingsuit-capture",
+        core,
+        &stream_name,
         properties! {
             *pw::keys::MEDIA_TYPE => "Video",
             *pw::keys::MEDIA_CATEGORY => "Capture",
@@ -323,14 +549,6 @@ fn run_pipewire_loop(
     )
     .map_err(|err| PortError::new("capture", format!("PipeWire StreamBox: {err}")))?;
 
-    let egl = match EglDmaBufImporter::try_new() {
-        Ok(importer) => Some(importer),
-        Err(err) => {
-            debug!(error = %err, "EGL DMA-BUF unavailable; negotiating MemFd-only PipeWire stream");
-            None
-        }
-    };
-    let format_pod_bytes = build_initial_format_pods(egl.as_ref())?;
     let mut format_pods: Vec<&Pod> = format_pod_bytes
         .iter()
         .filter_map(|bytes| Pod::from_bytes(bytes))
@@ -342,9 +560,9 @@ fn run_pipewire_loop(
         ));
     }
 
-    let state_slot = Arc::clone(slot);
-    let process_slot = Arc::clone(slot);
-    let _listener = stream
+    let state_slot = Arc::clone(&target.slot);
+    let process_slot = Arc::clone(&target.slot);
+    let listener = stream
         .add_local_listener_with_user_data(StreamFormatState::new(egl))
         .state_changed(move |_stream, _fmt_state, old, new| {
             debug!(?old, ?new, "PipeWire capture stream state changed");
@@ -363,21 +581,16 @@ fn run_pipewire_loop(
     stream
         .connect(
             Direction::Input,
-            Some(node_id),
+            Some(target.node_id),
             StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
             &mut format_pods,
         )
         .map_err(|err| PortError::new("capture", format!("PipeWire stream connect: {err}")))?;
 
-    let loop_weak = mainloop.downgrade();
-    let _quit_watch = quit_rx.attach(mainloop.loop_(), move |()| {
-        if let Some(ml) = loop_weak.upgrade() {
-            ml.quit();
-        }
-    });
-
-    mainloop.run();
-    Ok(())
+    Ok(ActivePipeWireStream {
+        _listener: listener,
+        _stream: stream,
+    })
 }
 
 fn on_param_changed(stream: &Stream, state: &mut StreamFormatState, id: u32, param: Option<&Pod>) {
@@ -510,7 +723,11 @@ fn handle_dmabuf_frame(
     if planes.is_empty() {
         return;
     }
-    let Some(egl) = state.egl.as_mut() else {
+    let Some(egl_cell) = state.egl.as_ref() else {
+        return;
+    };
+    let Ok(mut egl) = egl_cell.try_borrow_mut() else {
+        warn!("EGL DMA-BUF importer already borrowed on PipeWire thread");
         return;
     };
     let desc = DmaBufImageDesc {
@@ -907,8 +1124,7 @@ fn publish_shm_frame(slot: &Arc<(Mutex<FrameSlot>, Condvar)>, meta: FrameMeta, r
     } else {
         guard.raw = Some(frame_from_meta(meta, raw.to_vec()));
     }
-    guard.fresh = true;
-    guard.damage_epoch.fetch_add(1, Ordering::AcqRel);
+    mark_frame_published(&mut guard);
     cvar.notify_all();
 }
 
@@ -928,9 +1144,16 @@ fn publish_swapped_frame(
         let owned = std::mem::take(bytes);
         guard.raw = Some(frame_from_meta(meta, owned));
     }
-    guard.fresh = true;
-    guard.damage_epoch.fetch_add(1, Ordering::AcqRel);
+    mark_frame_published(&mut guard);
     cvar.notify_all();
+}
+
+fn mark_frame_published(guard: &mut FrameSlot) {
+    guard.fresh = true;
+    guard.damage_epoch.fetch_add(1, Ordering::Release);
+    if let Some(shared) = guard.shared_damage_epoch.as_ref() {
+        shared.fetch_add(1, Ordering::Release);
+    }
 }
 
 fn apply_frame_meta(target: &mut RawFrame, meta: FrameMeta) {
@@ -956,6 +1179,12 @@ fn frame_from_meta(meta: FrameMeta, bytes: Vec<u8>) -> RawFrame {
     }
 }
 
+fn publish_error_all(slots: &[Arc<(Mutex<FrameSlot>, Condvar)>], message: &str) {
+    for slot in slots {
+        publish_error(slot, message.to_owned());
+    }
+}
+
 fn publish_error(slot: &Arc<(Mutex<FrameSlot>, Condvar)>, message: String) {
     let (lock, cvar) = &**slot;
     if let Ok(mut guard) = lock.lock() {
@@ -967,7 +1196,184 @@ fn publish_error(slot: &Arc<(Mutex<FrameSlot>, Condvar)>, message: String) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
     use super::*;
+
+    impl StopSignal for Option<mpsc::Sender<()>> {
+        fn signal(&mut self) {
+            if let Some(tx) = self.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn handles_are_send_and_sync() {
+        assert_send_sync::<CapturedStreamHandle>();
+        assert_send_sync::<WaylandScreenCapture>();
+    }
+
+    fn make_test_handle(
+        pos: (i32, i32),
+        size: (u32, u32),
+        guard: &Arc<dyn CaptureSessionKeepalive>,
+    ) -> (Arc<(Mutex<FrameSlot>, Condvar)>, CapturedStreamHandle) {
+        let initial = FrameSlot::default();
+        let epoch = Arc::clone(&initial.damage_epoch);
+        let slot = Arc::new((Mutex::new(initial), Condvar::new()));
+        let handle = CapturedStreamHandle {
+            slot: Arc::clone(&slot),
+            damage_epoch: epoch,
+            stream_geometry: StreamGeometry {
+                position: Some(pos),
+                size: Some(size),
+            },
+            _session: Arc::clone(guard),
+        };
+        (slot, handle)
+    }
+
+    #[test]
+    fn dropping_subset_of_handles_keeps_shared_session_alive_until_last_drop() {
+        let (tx, rx) = mpsc::channel::<()>();
+        let worker_exited = Arc::new(AtomicBool::new(false));
+        let exited_flag = Arc::clone(&worker_exited);
+
+        let worker = thread::spawn(move || {
+            let _ = rx.recv();
+            exited_flag.store(true, Ordering::Release);
+        });
+
+        let guard: Arc<dyn CaptureSessionKeepalive> = Arc::new(PipeWireSessionGuard {
+            quit: Some(tx),
+            worker: Some(worker),
+            _portal_session: (),
+        });
+
+        let (slot_a, mut handle_a) = make_test_handle((0, 0), (1920, 1080), &guard);
+        let (_slot_b, handle_b) = make_test_handle((1920, 0), (2560, 1440), &guard);
+        drop(guard);
+
+        assert!(format!("{handle_a:?}").contains("CapturedStreamHandle"));
+        assert_eq!(handle_b.stream_geometry().size, Some((2560, 1440)));
+
+        drop(handle_b);
+        assert!(!worker_exited.load(Ordering::Acquire));
+
+        publish_shm_frame(
+            &slot_a,
+            FrameMeta {
+                width: 2,
+                height: 2,
+                stride: 8,
+                pixel_format: RawPixelFormat::Rgba,
+                timestamp_ms: 42,
+                cursor: None,
+                damage: vec![],
+            },
+            &[255u8; 16],
+        );
+        assert_eq!(handle_a.damage_epoch().load(Ordering::Acquire), 1);
+        let frame = handle_a.next_frame().expect("encode frame");
+        assert_eq!((frame.width, frame.height), (2, 2));
+        assert_ne!(frame.encoded_bytes, [] as [u8; 0]);
+
+        drop(handle_a);
+        assert!(worker_exited.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn attach_shared_damage_epoch_propagates_and_detaches_cleanly() {
+        let initial = FrameSlot::default();
+        let stream_epoch = Arc::clone(&initial.damage_epoch);
+        let slot = Arc::new((Mutex::new(initial), Condvar::new()));
+        let guard: Arc<dyn CaptureSessionKeepalive> = Arc::new(PipeWireSessionGuard {
+            quit: None::<mpsc::Sender<()>>,
+            worker: None,
+            _portal_session: (),
+        });
+        let handle = CapturedStreamHandle {
+            slot: Arc::clone(&slot),
+            damage_epoch: stream_epoch,
+            stream_geometry: StreamGeometry::default(),
+            _session: guard,
+        };
+
+        let shared = Arc::new(AtomicU64::new(10));
+        handle.attach_shared_damage_epoch(Some(Arc::clone(&shared)));
+
+        publish_shm_frame(
+            &slot,
+            FrameMeta {
+                width: 2,
+                height: 2,
+                stride: 8,
+                pixel_format: RawPixelFormat::Rgba,
+                timestamp_ms: 1,
+                cursor: None,
+                damage: vec![],
+            },
+            &[0u8; 16],
+        );
+        assert_eq!(handle.damage_epoch().load(Ordering::Acquire), 1);
+        assert_eq!(shared.load(Ordering::Acquire), 11);
+
+        let mut swapped = vec![1u8; 16];
+        publish_swapped_frame(
+            &slot,
+            FrameMeta {
+                width: 2,
+                height: 2,
+                stride: 8,
+                pixel_format: RawPixelFormat::Rgba,
+                timestamp_ms: 2,
+                cursor: None,
+                damage: vec![],
+            },
+            &mut swapped,
+        );
+        assert_eq!(handle.damage_epoch().load(Ordering::Acquire), 2);
+        assert_eq!(shared.load(Ordering::Acquire), 12);
+
+        handle.attach_shared_damage_epoch(None);
+        publish_shm_frame(
+            &slot,
+            FrameMeta {
+                width: 2,
+                height: 2,
+                stride: 8,
+                pixel_format: RawPixelFormat::Rgba,
+                timestamp_ms: 3,
+                cursor: None,
+                damage: vec![],
+            },
+            &[2u8; 16],
+        );
+        assert_eq!(handle.damage_epoch().load(Ordering::Acquire), 3);
+        assert_eq!(shared.load(Ordering::Acquire), 12);
+    }
+
+    #[test]
+    fn closed_slot_surfaces_error_and_persist_token_is_best_effort() {
+        let slot = Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
+        publish_error(&slot, "stream disconnected".into());
+        let err = read_or_wait_frame(&slot).expect_err("closed slot must error");
+        assert!(err.to_string().contains("stream disconnected"));
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "wingsuit-capture-token-test-{}",
+            std::process::id()
+        ));
+        persist_portal_restore_token(Some(&temp_path), Some("tok-abc"));
+        assert_eq!(load_restore_token(&temp_path).as_deref(), Some("tok-abc"));
+        persist_portal_restore_token(Some(&temp_path), Some("bad\ntoken"));
+        assert_eq!(load_restore_token(&temp_path).as_deref(), Some("tok-abc"));
+        let _ = std::fs::remove_file(&temp_path);
+    }
 
     #[test]
     fn dmabuf_and_shm_format_and_negotiation_pods_serialize_cleanly() {
