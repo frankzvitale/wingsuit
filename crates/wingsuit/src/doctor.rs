@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::{Connection, Dispatch, QueueHandle, protocol::wl_registry};
@@ -128,6 +129,19 @@ pub enum PortalProbe {
     Unavailable(String),
 }
 
+/// Read-only probe outcome for `org.freedesktop.portal.RemoteDesktop`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteDesktopProbe {
+    /// Portal answered with interface version and advertised device types.
+    Available {
+        version: u32,
+        supports_keyboard: bool,
+        supports_pointer: bool,
+    },
+    /// Portal D-Bus proxy or properties were unreachable.
+    Unavailable(String),
+}
+
 /// Read-only status of the configured UNIX control socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlSocketProbe {
@@ -161,6 +175,7 @@ pub struct DoctorSnapshot {
     pub socket_probe: ControlSocketProbe,
     pub wayland: WaylandProbe,
     pub screencast_portal: PortalProbe,
+    pub remote_desktop_portal: RemoteDesktopProbe,
     pub niri_rule: NiriRuleProbe,
     pub gemini_credential: SecretPresence,
     pub ort_runtime: OrtRuntimeStatus,
@@ -173,7 +188,8 @@ pub fn evaluate_report(snapshot: &DoctorSnapshot) -> DoctorReport {
         check_build(snapshot),
         check_wayland_session(&snapshot.wayland),
         check_overlay_global(&snapshot.wayland),
-        check_virtual_input_globals(&snapshot.wayland),
+        check_virtual_input_globals(&snapshot.wayland, &snapshot.remote_desktop_portal),
+        check_remote_desktop_portal(&snapshot.wayland, &snapshot.remote_desktop_portal),
         check_screencast_portal(&snapshot.screencast_portal),
         check_runtime_socket(snapshot),
         check_gemini_credential(&snapshot.gemini_credential),
@@ -199,6 +215,7 @@ async fn collect_live_snapshot(socket_path: &Path) -> DoctorSnapshot {
     let socket_probe = probe_control_socket(socket_path).await;
     let wayland = probe_wayland(desktop_label.clone());
     let screencast_portal = probe_screencast_portal().await;
+    let remote_desktop_portal = probe_remote_desktop_portal().await;
     let niri_rule = probe_niri_rule(is_niri_session(desktop_label.as_deref()));
     let gemini_credential = SecretKey::probe_env_or_file("GEMINI_API_KEY", "GEMINI_API_KEY_FILE");
     let ort_runtime = probe_onnx_runtime();
@@ -210,6 +227,7 @@ async fn collect_live_snapshot(socket_path: &Path) -> DoctorSnapshot {
         socket_probe,
         wayland,
         screencast_portal,
+        remote_desktop_portal,
         niri_rule,
         gemini_credential,
         ort_runtime,
@@ -329,7 +347,30 @@ fn check_overlay_global(wayland: &WaylandProbe) -> DoctorCheck {
     }
 }
 
-fn check_virtual_input_globals(wayland: &WaylandProbe) -> DoctorCheck {
+fn has_native_virtual_input(wayland: &WaylandProbe) -> bool {
+    matches!(
+        wayland,
+        WaylandProbe::Connected { globals, .. }
+            if globals.has("zwlr_virtual_pointer_manager_v1")
+                && globals.has("zwp_virtual_keyboard_manager_v1")
+    )
+}
+
+const fn remote_desktop_eis_ready(portal: &RemoteDesktopProbe) -> bool {
+    matches!(
+        portal,
+        RemoteDesktopProbe::Available {
+            version,
+            supports_keyboard: true,
+            supports_pointer: true,
+        } if *version >= 2
+    )
+}
+
+fn check_virtual_input_globals(
+    wayland: &WaylandProbe,
+    remote_desktop: &RemoteDesktopProbe,
+) -> DoctorCheck {
     let WaylandProbe::Connected { globals, .. } = wayland else {
         return DoctorCheck {
             name: "virtual-input",
@@ -349,13 +390,75 @@ fn check_virtual_input_globals(wayland: &WaylandProbe) -> DoctorCheck {
             hint: None,
         };
     }
+    if remote_desktop_eis_ready(remote_desktop) {
+        return DoctorCheck {
+            name: "virtual-input",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "virtual_pointer={has_pointer} virtual_keyboard={has_keyboard} (native Wayland virtual-input absent; RemoteDesktop/EIS fallback ready for --armed)"
+            ),
+            hint: None,
+        };
+    }
     DoctorCheck {
         name: "virtual-input",
         status: CheckStatus::Warn,
         detail: format!(
             "virtual_pointer={has_pointer} virtual_keyboard={has_keyboard} (dry-run works; --armed unavailable)"
         ),
-        hint: Some("Use Niri or Hyprland for native Wayland virtual input protocols.".into()),
+        hint: Some(
+            "Use Niri or Hyprland for native Wayland virtual input, or xdg-desktop-portal RemoteDesktop v2+ (Plasma/GNOME) for EIS."
+                .into(),
+        ),
+    }
+}
+
+fn check_remote_desktop_portal(wayland: &WaylandProbe, portal: &RemoteDesktopProbe) -> DoctorCheck {
+    match portal {
+        RemoteDesktopProbe::Available {
+            version,
+            supports_keyboard: true,
+            supports_pointer: true,
+        } if *version >= 2 => DoctorCheck {
+            name: "remote-desktop",
+            status: CheckStatus::Ok,
+            detail: format!(
+                "org.freedesktop.portal.RemoteDesktop v{version} reachable (Keyboard + Pointer + EIS)"
+            ),
+            hint: None,
+        },
+        RemoteDesktopProbe::Available {
+            version,
+            supports_keyboard,
+            supports_pointer,
+        } => DoctorCheck {
+            name: "remote-desktop",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "org.freedesktop.portal.RemoteDesktop v{version} (keyboard={supports_keyboard} pointer={supports_pointer}; need v2+ with Keyboard + Pointer for EIS)"
+            ),
+            hint: Some(
+                "Update xdg-desktop-portal and compositor backend (xdg-desktop-portal-kde / -gnome) for RemoteDesktop v2+ ConnectToEIS."
+                    .into(),
+            ),
+        },
+        RemoteDesktopProbe::Unavailable(_) if has_native_virtual_input(wayland) => DoctorCheck {
+            name: "remote-desktop",
+            status: CheckStatus::Ok,
+            detail: "not required (native Wayland virtual-input available)".into(),
+            hint: None,
+        },
+        RemoteDesktopProbe::Unavailable(err) => DoctorCheck {
+            name: "remote-desktop",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "org.freedesktop.portal.RemoteDesktop unreachable: {err} (--dry-run works; --armed needs native virtual-input or RemoteDesktop v2+)"
+            ),
+            hint: Some(
+                "Install and run xdg-desktop-portal-kde / xdg-desktop-portal-gnome (v2+) on Plasma/GNOME for --armed EIS input."
+                    .into(),
+            ),
+        },
     }
 }
 
@@ -695,6 +798,23 @@ async fn probe_screencast_portal() -> PortalProbe {
     }
 }
 
+async fn probe_remote_desktop_portal() -> RemoteDesktopProbe {
+    let portal = match RemoteDesktop::new().await {
+        Ok(portal) => portal,
+        Err(err) => return RemoteDesktopProbe::Unavailable(err.to_string()),
+    };
+    let version = portal.version();
+    let devices = match portal.available_device_types().await {
+        Ok(devices) => devices,
+        Err(err) => return RemoteDesktopProbe::Unavailable(err.to_string()),
+    };
+    RemoteDesktopProbe::Available {
+        version,
+        supports_keyboard: devices.contains(DeviceType::KEYBOARD),
+        supports_pointer: devices.contains(DeviceType::POINTER),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -724,6 +844,11 @@ mod tests {
             screencast_portal: PortalProbe::Available {
                 supports_monitor: true,
                 supports_metadata_cursor: true,
+            },
+            remote_desktop_portal: RemoteDesktopProbe::Available {
+                version: 2,
+                supports_keyboard: true,
+                supports_pointer: true,
             },
             niri_rule: NiriRuleProbe::RuleFound(PathBuf::from(
                 "/home/user/.config/niri/config.kdl",
@@ -839,5 +964,93 @@ mod tests {
             }
         "#;
         assert!(!has_niri_hide_overlay_rule(commented_and_window_rule));
+    }
+
+    fn plasma_wayland_probe() -> WaylandProbe {
+        WaylandProbe::Connected {
+            display: "wayland-0".into(),
+            desktop: Some("KDE".into()),
+            globals: WaylandGlobals {
+                interfaces: ["wl_seat", "wl_shm"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            },
+        }
+    }
+
+    fn find_check(report: &DoctorReport, name: &str) -> DoctorCheck {
+        report
+            .checks
+            .iter()
+            .find(|c| c.name == name)
+            .cloned()
+            .expect("expected doctor check")
+    }
+
+    #[test]
+    fn remote_desktop_v2_on_plasma_reports_ok_and_eis_fallback_readiness() {
+        let mut snap = healthy_niri_snapshot();
+        snap.wayland = plasma_wayland_probe();
+        snap.niri_rule = NiriRuleProbe::NotNiri;
+        snap.remote_desktop_portal = RemoteDesktopProbe::Available {
+            version: 2,
+            supports_keyboard: true,
+            supports_pointer: true,
+        };
+        let report = evaluate_report(&snap);
+        assert!(!report.has_failures());
+        let rd = find_check(&report, "remote-desktop");
+        assert_eq!(rd.status, CheckStatus::Ok);
+        assert!(rd.detail.contains("v2"));
+        let vi = find_check(&report, "virtual-input");
+        assert_eq!(vi.status, CheckStatus::Warn);
+        assert!(vi.detail.contains("RemoteDesktop/EIS fallback ready"));
+    }
+
+    #[test]
+    fn remote_desktop_v1_and_missing_devices_report_warnings() {
+        let mut snap = healthy_niri_snapshot();
+        snap.wayland = plasma_wayland_probe();
+        snap.niri_rule = NiriRuleProbe::NotNiri;
+
+        snap.remote_desktop_portal = RemoteDesktopProbe::Available {
+            version: 1,
+            supports_keyboard: true,
+            supports_pointer: true,
+        };
+        let rd_v1 = find_check(&evaluate_report(&snap), "remote-desktop");
+        assert_eq!(rd_v1.status, CheckStatus::Warn);
+        assert!(rd_v1.detail.contains("need v2+"));
+
+        snap.remote_desktop_portal = RemoteDesktopProbe::Available {
+            version: 2,
+            supports_keyboard: true,
+            supports_pointer: false,
+        };
+        let rd_no_ptr = find_check(&evaluate_report(&snap), "remote-desktop");
+        assert_eq!(rd_no_ptr.status, CheckStatus::Warn);
+        assert!(rd_no_ptr.detail.contains("pointer=false"));
+    }
+
+    #[test]
+    fn remote_desktop_unavailable_depends_on_native_virtual_input() {
+        let mut snap = healthy_niri_snapshot();
+        snap.wayland = plasma_wayland_probe();
+        snap.niri_rule = NiriRuleProbe::NotNiri;
+        snap.remote_desktop_portal = RemoteDesktopProbe::Unavailable("dbus missing".into());
+        let report = evaluate_report(&snap);
+        let rd = find_check(&report, "remote-desktop");
+        assert_eq!(rd.status, CheckStatus::Warn);
+        assert!(rd.detail.contains("unreachable"));
+        let vi = find_check(&report, "virtual-input");
+        assert_eq!(vi.status, CheckStatus::Warn);
+        assert!(vi.detail.contains("--armed unavailable"));
+
+        let mut niri_snap = healthy_niri_snapshot();
+        niri_snap.remote_desktop_portal = RemoteDesktopProbe::Unavailable("not installed".into());
+        let niri_rd = find_check(&evaluate_report(&niri_snap), "remote-desktop");
+        assert_eq!(niri_rd.status, CheckStatus::Ok);
+        assert!(niri_rd.detail.contains("not required"));
     }
 }
