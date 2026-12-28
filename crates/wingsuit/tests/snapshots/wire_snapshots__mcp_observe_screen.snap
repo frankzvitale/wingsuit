@@ -1,0 +1,22 @@
+---
+source: crates/wingsuit/tests/wire_snapshots.rs
+expression: observe_reply
+---
+{
+  "id": 2,
+  "jsonrpc": "2.0",
+  "result": {
+    "content": [
+      {
+        "data": "/9j/2Q==",
+        "mimeType": "image/jpeg",
+        "type": "image"
+      },
+      {
+        "text": "{\"cursor\":{\"x\":500,\"y\":500},\"height\":720,\"session\":{\"arming_mode\":\"DryRun\",\"history_len\":0,\"pause_reason\":null,\"pending_confirmation\":null,\"phase\":\"idle\"},\"timestamp_ms\":100,\"width\":1280}",
+        "type": "text"
+      }
+    ],
+    "isError": false
+  }
+}

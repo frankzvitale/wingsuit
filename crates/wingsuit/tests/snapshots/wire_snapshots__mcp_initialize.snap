@@ -1,0 +1,18 @@
+---
+source: crates/wingsuit/tests/wire_snapshots.rs
+expression: init_reply
+---
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": {
+    "capabilities": {
+      "tools": {}
+    },
+    "protocolVersion": "2024-11-05",
+    "serverInfo": {
+      "name": "wingsuit",
+      "version": "0.1.0"
+    }
+  }
+}

@@ -1,0 +1,203 @@
+---
+source: crates/wingsuit/tests/wire_snapshots.rs
+expression: mcp_tool_definitions()
+---
+[
+  {
+    "description": "Capture one RAM-only JPEG frame of the active Wayland monitor (never persisted to disk).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "observe_screen"
+  },
+  {
+    "description": "Propose one desktop action on a 0..=999 normalized grid, strictly gated by Wingsuit ArmingMode (default DryRun), SafetyGate, and Takeover.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "enum": [
+            "click_at",
+            "double_click_at",
+            "move_mouse",
+            "drag_and_drop",
+            "scroll_at",
+            "type_text_at",
+            "key_combination",
+            "wait_5_seconds"
+          ],
+          "type": "string"
+        },
+        "button": {
+          "enum": [
+            "left",
+            "middle",
+            "right"
+          ],
+          "type": "string"
+        },
+        "destination_x": {
+          "maximum": 999,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "destination_y": {
+          "maximum": 999,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "direction": {
+          "enum": [
+            "up",
+            "down",
+            "left",
+            "right"
+          ],
+          "type": "string"
+        },
+        "intent": {
+          "type": "string"
+        },
+        "keys": {
+          "type": "string"
+        },
+        "magnitude": {
+          "type": "integer"
+        },
+        "press_enter": {
+          "type": "boolean"
+        },
+        "safety_decision": {
+          "type": "object"
+        },
+        "text": {
+          "type": "string"
+        },
+        "x": {
+          "maximum": 999,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "y": {
+          "maximum": 999,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object"
+    },
+    "name": "propose_action"
+  },
+  {
+    "description": "Render or clear click-through visual annotations on the Wayland overlay.",
+    "inputSchema": {
+      "properties": {
+        "bottom": {
+          "maximum": 999,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "clear": {
+          "type": "boolean"
+        },
+        "kind": {
+          "enum": [
+            "highlight_box",
+            "pointer_callout",
+            "text_banner",
+            "question_prompt"
+          ],
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "left": {
+          "maximum": 999,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "question": {
+          "type": "string"
+        },
+        "right": {
+          "maximum": 999,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        },
+        "top": {
+          "maximum": 999,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "x": {
+          "maximum": 999,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "y": {
+          "maximum": 999,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "name": "annotate_screen"
+  },
+  {
+    "description": "Inspect current Wingsuit session phase, arming mode, pending confirmation, and pause state.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "session_status"
+  },
+  {
+    "description": "Approve a pending high-risk SafetyGate confirmation prompt.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "confirm"
+  },
+  {
+    "description": "Reject a pending high-risk SafetyGate confirmation prompt.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "deny"
+  },
+  {
+    "description": "Immediately trigger Takeover pause and halt all autonomous actuation.",
+    "inputSchema": {
+      "properties": {
+        "reason": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "abort"
+  },
+  {
+    "description": "Resume a session paused by Takeover.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "resume"
+  }
+]

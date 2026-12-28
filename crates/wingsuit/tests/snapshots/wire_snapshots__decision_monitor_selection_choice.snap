@@ -1,0 +1,41 @@
+---
+source: crates/wingsuit/tests/wire_snapshots.rs
+expression: monitor
+---
+{
+  "input": [
+    {
+      "text": "Monitor `DP-1` (1280x720):",
+      "type": "text"
+    },
+    {
+      "data": "/9j/2Q==",
+      "mime_type": "image/jpeg",
+      "type": "image"
+    },
+    {
+      "text": "Monitor `HDMI-A-1` (1280x720):",
+      "type": "text"
+    },
+    {
+      "data": "/9j/2Q==",
+      "mime_type": "image/jpeg",
+      "type": "image"
+    },
+    {
+      "text": "User desktop instruction: reply to the Slack thread",
+      "type": "text"
+    }
+  ],
+  "model": "gemini-decision-2",
+  "questions": {
+    "target_monitor": {
+      "choices": [
+        "DP-1",
+        "HDMI-A-1"
+      ],
+      "instructions": "Select the monitor connector ID showing the application or UI element needed to fulfill the user desktop instruction.",
+      "type": "choice"
+    }
+  }
+}

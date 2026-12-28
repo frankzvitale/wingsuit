@@ -1,0 +1,17 @@
+---
+source: crates/wingsuit/tests/wire_snapshots.rs
+expression: require_confirm
+---
+{
+  "id": 11,
+  "jsonrpc": "2.0",
+  "result": {
+    "content": [
+      {
+        "text": "{\"outcome\":{\"kind\":\"awaiting_confirmation\",\"reason\":\"Irreversible delete\"},\"session\":{\"arming_mode\":\"Armed\",\"history_len\":0,\"pause_reason\":null,\"pending_confirmation\":\"Irreversible delete\",\"phase\":\"awaiting_confirmation\"}}",
+        "type": "text"
+      }
+    ],
+    "isError": false
+  }
+}

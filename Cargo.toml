@@ -16,13 +16,16 @@ repository = "https://github.com/frankzvitale/wingsuit"
 ashpd = { version = "0.14.3", features = ["screencast"] }
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
+divan = "0.1.21"
 font8x8 = "0.3.1"
 futures-util = "0.3.34"
 glow = "0.18.0"
+insta = { version = "1.49.0", features = ["json"] }
 jpeg-encoder = "0.7.1"
 khronos-egl = { version = "6.0.0", features = ["static"] }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "tracing", "api-27"] }
 pipewire = { version = "0.10.1", features = ["v0_3_33"] }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["charset", "http2", "json", "rustls-no-provider"] }
 rustix = { version = "1.1.6", features = ["fs"] }
 rustls = { version = "0.23.36", default-features = false, features = ["ring", "std", "tls12"] }

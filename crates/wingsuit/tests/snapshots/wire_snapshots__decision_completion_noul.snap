@@ -1,0 +1,24 @@
+---
+source: crates/wingsuit/tests/wire_snapshots.rs
+expression: completion
+---
+{
+  "input": [
+    {
+      "data": "/9j/2Q==",
+      "mime_type": "image/jpeg",
+      "type": "image"
+    },
+    {
+      "text": "User instruction: open settings\nActions already taken: 1",
+      "type": "text"
+    }
+  ],
+  "model": "gemini-decision-2",
+  "questions": {
+    "goal_completed": {
+      "instructions": "Based on the current desktop screen, does the user's requested goal already appear completely satisfied with no further desktop actions needed?",
+      "type": "noul"
+    }
+  }
+}

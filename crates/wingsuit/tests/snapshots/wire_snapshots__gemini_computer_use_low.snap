@@ -1,0 +1,93 @@
+---
+source: crates/wingsuit/tests/wire_snapshots.rs
+expression: body
+---
+{
+  "contents": [
+    {
+      "parts": [
+        {
+          "text": "highlight center"
+        },
+        {
+          "inlineData": {
+            "data": "/9j/2Q==",
+            "mimeType": "image/jpeg"
+          }
+        }
+      ],
+      "role": "user"
+    }
+  ],
+  "generationConfig": {
+    "thinkingConfig": {
+      "thinkingLevel": "low"
+    }
+  },
+  "systemInstruction": {
+    "parts": [
+      {
+        "text": "You control a Wayland Linux desktop using normalized 0..=999 coordinates where (0,0) is top-left and (999,999) is bottom-right. Always include a short `intent` on every action. For risky or irreversible actions (sending messages, deleting files, purchases, auth), include `safety_decision: {\"decision\": \"require_confirmation\", \"explanation\": \"...\"}`. Use `annotate_screen` to highlight regions or ask clarifying questions."
+      }
+    ]
+  },
+  "tools": [
+    {
+      "computerUse": {
+        "environment": "ENVIRONMENT_DESKTOP"
+      }
+    },
+    {
+      "functionDeclarations": [
+        {
+          "description": "Draw a non-intrusive visual annotation or clarifying question on the user's overlay (0..=999 coordinates). Use left/top/right/bottom for highlight_box, x/y for pointer_callout, text for text_banner, and question for question_prompt.",
+          "name": "annotate_screen",
+          "parameters": {
+            "properties": {
+              "bottom": {
+                "type": "INTEGER"
+              },
+              "kind": {
+                "enum": [
+                  "highlight_box",
+                  "pointer_callout",
+                  "text_banner",
+                  "question_prompt"
+                ],
+                "type": "STRING"
+              },
+              "label": {
+                "type": "STRING"
+              },
+              "left": {
+                "type": "INTEGER"
+              },
+              "question": {
+                "type": "STRING"
+              },
+              "right": {
+                "type": "INTEGER"
+              },
+              "text": {
+                "type": "STRING"
+              },
+              "top": {
+                "type": "INTEGER"
+              },
+              "x": {
+                "type": "INTEGER"
+              },
+              "y": {
+                "type": "INTEGER"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "OBJECT"
+          }
+        }
+      ]
+    }
+  ]
+}
