@@ -3,6 +3,7 @@
 pub mod capture;
 pub mod compositor_ipc;
 pub mod dmabuf_egl;
+pub mod eis_input;
 pub mod frame_encode;
 pub mod hyprland_ipc;
 pub mod input;
@@ -18,6 +19,7 @@ pub use compositor_ipc::{
     CompositorKind, CompositorSnapshot, detect_compositor, is_strong_local_match,
     query_active_compositor_snapshot,
 };
+pub use eis_input::{EisInputActuator, EisRegion, map_viewport_to_eis_region};
 pub use hyprland_ipc::{hyprland_socket_path, query_hyprland_snapshot};
 pub use input::WaylandVirtualInput;
 pub use niri_ipc::{

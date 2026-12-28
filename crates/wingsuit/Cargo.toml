@@ -23,6 +23,7 @@ jpeg-encoder.workspace = true
 khronos-egl.workspace = true
 ort.workspace = true
 pipewire.workspace = true
+reis.workspace = true
 reqwest.workspace = true
 rustix.workspace = true
 rustls.workspace = true
