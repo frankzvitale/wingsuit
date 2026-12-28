@@ -81,7 +81,7 @@ pub struct VisualSafetyAssessment {
 }
 
 /// System-1 multimodal decision client calling `POST /v1beta/decisions`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GeminiDecisionMonitor {
     config: DecisionConfig,
     api_key: SecretKey,

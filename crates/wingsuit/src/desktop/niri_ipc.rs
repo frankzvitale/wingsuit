@@ -13,6 +13,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use wingsuit_core::{MonitorGeometry, MonitorTarget, OutputId, OutputTransform, PortError};
 
+use super::compositor_ipc::{
+    CompositorSnapshot, CompositorWindow, CompositorWorkspace, WindowView, WorkspaceView,
+    route_view_to_monitor, scale_to_milli, sort_monitors_by_layout,
+};
+
 const IPC_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Environment variable pointing to Niri's live IPC UNIX socket.
@@ -27,6 +32,17 @@ pub struct NiriWorkspace {
     pub is_focused: bool,
 }
 
+impl From<NiriWorkspace> for CompositorWorkspace {
+    fn from(ws: NiriWorkspace) -> Self {
+        Self {
+            id: ws.id,
+            output: ws.output,
+            is_active: ws.is_active,
+            is_focused: ws.is_focused,
+        }
+    }
+}
+
 /// Metadata for one Niri window returned by `"Windows"`.
 ///
 /// [`fmt::Debug`] redacts [`Self::title`] so arbitrary window titles do not leak into logs.
@@ -37,6 +53,18 @@ pub struct NiriWindow {
     pub app_id: Option<String>,
     pub workspace_id: Option<u64>,
     pub is_focused: bool,
+}
+
+impl From<NiriWindow> for CompositorWindow {
+    fn from(win: NiriWindow) -> Self {
+        Self {
+            id: win.id,
+            title: win.title,
+            app_id: win.app_id,
+            workspace_id: win.workspace_id,
+            is_focused: win.is_focused,
+        }
+    }
 }
 
 impl fmt::Debug for NiriWindow {
@@ -58,6 +86,17 @@ pub struct NiriSnapshot {
     pub workspaces: Vec<NiriWorkspace>,
     pub windows: Vec<NiriWindow>,
     pub focused_output: Option<OutputId>,
+}
+
+impl From<NiriSnapshot> for CompositorSnapshot {
+    fn from(snap: NiriSnapshot) -> Self {
+        Self {
+            outputs: snap.outputs,
+            workspaces: snap.workspaces.into_iter().map(Into::into).collect(),
+            windows: snap.windows.into_iter().map(Into::into).collect(),
+            focused_output: snap.focused_output,
+        }
+    }
 }
 
 /// Resolves `$NIRI_SOCKET` if set and non-empty.
@@ -142,12 +181,7 @@ pub fn parse_outputs_response(raw: &str) -> Result<Vec<MonitorGeometry>, PortErr
             outputs.push(geom);
         }
     }
-    outputs.sort_by(|a, b| {
-        a.logical_x
-            .cmp(&b.logical_x)
-            .then_with(|| a.logical_y.cmp(&b.logical_y))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    sort_monitors_by_layout(&mut outputs);
     Ok(outputs)
 }
 
@@ -170,20 +204,6 @@ fn build_monitor_geometry(key: &str, out: &RawOutput) -> Option<MonitorGeometry>
         scale_milli,
         transform: OutputTransform::parse_label(&logical.transform),
     })
-}
-
-fn scale_to_milli(scale: f64) -> u32 {
-    if !scale.is_finite() || scale <= 0.0 {
-        return 1000;
-    }
-    let scaled = (scale * 1000.0).round();
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "scale clamped to [0.1, 10.0]"
-    )]
-    let clamped = scaled.clamp(100.0, 10_000.0) as u32;
-    clamped
 }
 
 #[derive(Deserialize)]
@@ -296,177 +316,21 @@ pub fn route_instruction_to_monitor(
     snapshot: &NiriSnapshot,
     instruction: &str,
 ) -> Option<MonitorTarget> {
-    let lowered = instruction.to_ascii_lowercase();
-    if let Some(target) = match_explicit_output(&snapshot.outputs, &lowered) {
-        return Some(target);
-    }
-    if let Some(target) = match_directional_output(&snapshot.outputs, &lowered) {
-        return Some(target);
-    }
-    if let Some(target) = match_window_output(snapshot, &lowered) {
-        return Some(target);
-    }
-    snapshot.focused_output.clone().map(|output| MonitorTarget {
-        output,
-        reason: "focused output".into(),
-    })
-}
-
-fn match_explicit_output(outputs: &[MonitorGeometry], lowered: &str) -> Option<MonitorTarget> {
-    let mut ordered: Vec<&MonitorGeometry> = outputs.iter().collect();
-    ordered.sort_by_key(|a| std::cmp::Reverse(a.id.as_str().len()));
-    ordered.into_iter().find_map(|out| {
-        let needle = out.id.as_str().to_ascii_lowercase();
-        contains_connector_token(lowered, &needle).then(|| MonitorTarget {
-            output: out.id.clone(),
-            reason: "explicit output name".into(),
-        })
-    })
-}
-
-fn contains_connector_token(haystack: &str, needle: &str) -> bool {
-    haystack
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-        .any(|token| token == needle)
-}
-
-fn match_directional_output(outputs: &[MonitorGeometry], lowered: &str) -> Option<MonitorTarget> {
-    if outputs.is_empty() {
-        return None;
-    }
-    let mut by_x: Vec<&MonitorGeometry> = outputs.iter().collect();
-    by_x.sort_by_key(|m| m.logical_x);
-    let mut by_y: Vec<&MonitorGeometry> = outputs.iter().collect();
-    by_y.sort_by_key(|m| m.logical_y);
-
-    let chosen = if lowered.contains("left monitor") || lowered.contains("left screen") {
-        by_x.first().copied().map(|m| (m, "left monitor"))
-    } else if lowered.contains("right monitor") || lowered.contains("right screen") {
-        by_x.last().copied().map(|m| (m, "right monitor"))
-    } else if lowered.contains("center monitor") || lowered.contains("middle monitor") {
-        by_x.get(by_x.len() / 2)
-            .copied()
-            .map(|m| (m, "center monitor"))
-    } else if lowered.contains("top monitor") || lowered.contains("upper monitor") {
-        by_y.first().copied().map(|m| (m, "top monitor"))
-    } else if lowered.contains("bottom monitor") || lowered.contains("lower monitor") {
-        by_y.last().copied().map(|m| (m, "bottom monitor"))
-    } else {
-        None
-    };
-
-    chosen.map(|(m, label)| MonitorTarget {
-        output: m.id.clone(),
-        reason: label.into(),
-    })
-}
-
-const TITLE_STOPWORDS: &[&str] = &[
-    "back",
-    "click",
-    "close",
-    "copy",
-    "down",
-    "focus",
-    "highlight",
-    "left",
-    "monitor",
-    "open",
-    "paste",
-    "press",
-    "right",
-    "screen",
-    "scroll",
-    "settings",
-    "switch",
-    "type",
-    "window",
-];
-
-fn match_window_output(snapshot: &NiriSnapshot, lowered: &str) -> Option<MonitorTarget> {
-    let ws_map: HashMap<u64, (&OutputId, bool)> = snapshot
-        .workspaces
-        .iter()
-        .filter_map(|ws| ws.output.as_ref().map(|out| (ws.id, (out, ws.is_active))))
-        .collect();
-
-    if let Some(target) = find_window_match(&snapshot.windows, &ws_map, |win| {
-        window_matches_app_id(win, lowered)
-    }) {
-        return Some(target);
-    }
-    find_window_match(&snapshot.windows, &ws_map, |win| {
-        window_matches_title(win, lowered)
-    })
-}
-
-fn find_window_match(
-    windows: &[NiriWindow],
-    ws_map: &HashMap<u64, (&OutputId, bool)>,
-    predicate: impl Fn(&NiriWindow) -> bool,
-) -> Option<MonitorTarget> {
-    let mut fallback: Option<OutputId> = None;
-    for win in windows {
-        let Some(&(output, is_active)) = win.workspace_id.and_then(|id| ws_map.get(&id)) else {
-            continue;
-        };
-        if !predicate(win) {
-            continue;
-        }
-        if is_active {
-            return Some(MonitorTarget {
-                output: output.clone(),
-                reason: "matched open window".into(),
-            });
-        }
-        if fallback.is_none() {
-            fallback = Some(output.clone());
-        }
-    }
-    fallback.map(|output| MonitorTarget {
-        output,
-        reason: "matched open window".into(),
-    })
-}
-
-fn window_matches_app_id(win: &NiriWindow, lowered: &str) -> bool {
-    let Some(app_id) = &win.app_id else {
-        return false;
-    };
-    let short = app_id
-        .rsplit('.')
-        .next()
-        .unwrap_or(app_id)
-        .to_ascii_lowercase();
-    if short.len() >= 3 && contains_connector_token(lowered, &short) {
-        return true;
-    }
-    short
-        .split(['-', '_'])
-        .filter(|part| part.len() >= 4 && !is_generic_app_part(part))
-        .any(|part| contains_word(lowered, part))
-}
-
-fn is_generic_app_part(part: &str) -> bool {
-    matches!(part, "browser" | "client" | "desktop" | "editor" | "viewer")
-}
-
-fn window_matches_title(win: &NiriWindow, lowered: &str) -> bool {
-    let Some(title) = &win.title else {
-        return false;
-    };
-    title
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| w.len() >= 4)
-        .map(str::to_ascii_lowercase)
-        .filter(|w| !TITLE_STOPWORDS.contains(&w.as_str()))
-        .any(|word| contains_word(lowered, &word))
-}
-
-fn contains_word(haystack: &str, needle: &str) -> bool {
-    haystack
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|token| token == needle)
+    route_view_to_monitor(
+        &snapshot.outputs,
+        snapshot.workspaces.iter().map(|ws| WorkspaceView {
+            id: ws.id,
+            output: ws.output.as_ref(),
+            is_active: ws.is_active,
+        }),
+        snapshot.windows.iter().map(|win| WindowView {
+            title: win.title.as_deref(),
+            app_id: win.app_id.as_deref(),
+            workspace_id: win.workspace_id,
+        }),
+        snapshot.focused_output.as_ref(),
+        instruction,
+    )
 }
 
 #[cfg(test)]
@@ -536,6 +400,16 @@ mod tests {
             snap.focused_output.as_ref().map(OutputId::as_str),
             Some("DP-2")
         );
+    }
+
+    #[test]
+    fn converts_niri_snapshot_to_compositor_snapshot() {
+        let niri = sample_snapshot();
+        let unified: CompositorSnapshot = niri.clone().into();
+        assert_eq!(unified.outputs, niri.outputs);
+        assert_eq!(unified.workspaces.len(), niri.workspaces.len());
+        assert_eq!(unified.windows.len(), niri.windows.len());
+        assert_eq!(unified.focused_output, niri.focused_output);
     }
 
     #[test]

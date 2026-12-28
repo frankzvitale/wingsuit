@@ -15,8 +15,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tokio::sync::{oneshot, watch};
 use tracing::warn;
 use wingsuit_core::{
-    ArmingMode, DesktopAction, InferenceBackend, InputActuator, PortError, SafetyGate, Session,
-    TakeoverProfile, TurnRequest, TurnResponse, correlate_stream_output,
+    ArmingMode, DesktopAction, InferenceBackend, InputActuator, OutputId, OverlaySurface,
+    PortError, SafetyGate, ScreenCapture, Session, TakeoverProfile, TurnRequest, TurnResponse,
+    correlate_stream_output,
 };
 
 use crate::cuda_compiled;
@@ -25,9 +26,11 @@ use crate::daemon::{
     ControlReply, ControlRequest, DaemonServer, DryRunNoopActuator, default_socket_path,
     send_control_request,
 };
+use crate::desktop::compositor_ipc::route_instruction_to_monitor;
 use crate::desktop::{
-    StreamGeometry, WaylandOverlay, WaylandScreenCapture, WaylandVirtualInput, niri_socket_path,
-    query_niri_snapshot,
+    CapturedStreamHandle, CompositorSnapshot, OutputBinding, OutputPool, OutputPoolController,
+    StreamGeometry, WaylandOverlay, WaylandScreenCapture, WaylandVirtualInput, bind_output_ids,
+    is_strong_local_match, query_active_compositor_snapshot,
 };
 use crate::doctor::run_live_doctor;
 use crate::inference::{
@@ -172,7 +175,7 @@ pub enum Command {
         #[arg(long)]
         asr_model_dir: Option<PathBuf>,
 
-        /// Pin overlay and virtual pointer to a specific Wayland output (e.g., `DP-1`); auto-correlated via Niri IPC when omitted.
+        /// Pin overlay and virtual pointer to a specific Wayland output (e.g., `DP-1`); auto-correlated via compositor IPC (Niri/Hyprland) when omitted.
         #[arg(long)]
         output: Option<String>,
 
@@ -558,17 +561,18 @@ fn build_live_inference(
     decision_monitor: bool,
     runtime: tokio::runtime::Handle,
     cancel_rx: watch::Receiver<bool>,
-) -> Result<LiveInference, PortError> {
+) -> Result<(LiveInference, Option<GeminiDecisionMonitor>), PortError> {
     let base = build_base_inference(planner, runtime.clone(), cancel_rx.clone())?;
     if !decision_monitor {
-        return Ok(LiveInference::Direct(Box::new(base)));
+        return Ok((LiveInference::Direct(Box::new(base)), None));
     }
     let api_key = SecretKey::from_env_or_file("GEMINI_API_KEY", "GEMINI_API_KEY_FILE")?;
     let monitor = GeminiDecisionMonitor::new(DecisionConfig::default(), api_key, runtime)?
         .with_cancel(cancel_rx);
-    Ok(LiveInference::Monitored(Box::new(MonitoredInference::new(
-        base, monitor,
-    ))))
+    Ok((
+        LiveInference::Monitored(Box::new(MonitoredInference::new(base, monitor.clone()))),
+        Some(monitor),
+    ))
 }
 
 fn build_live_voice(
@@ -614,6 +618,16 @@ fn build_live_voice(
     }
 }
 
+fn query_active_snapshot_best_effort() -> Option<CompositorSnapshot> {
+    match query_active_compositor_snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            warn!(error = %err, "failed to query compositor IPC snapshot");
+            None
+        }
+    }
+}
+
 fn resolve_target_output(
     explicit: Option<&str>,
     stream_geometry: StreamGeometry,
@@ -621,8 +635,7 @@ fn resolve_target_output(
     if let Some(name) = explicit.filter(|s| !s.trim().is_empty()) {
         return Some(name.trim().to_owned());
     }
-    let socket = niri_socket_path()?;
-    let snapshot = query_niri_snapshot(&socket).ok()?;
+    let snapshot = query_active_snapshot_best_effort()?;
     if let Some(geom) = correlate_stream_output(
         &snapshot.outputs,
         stream_geometry.position,
@@ -633,7 +646,7 @@ fn resolve_target_output(
     if let Some(focused) = snapshot.focused_output {
         warn!(
             fallback = focused.as_str(),
-            "could not uniquely correlate ScreenCast stream to a Niri output; falling back to focused output"
+            "could not uniquely correlate ScreenCast stream to a compositor output; falling back to focused output"
         );
         return Some(focused.as_str().to_owned());
     }
@@ -764,6 +777,195 @@ fn handle_mcp_control_request(
     }
 }
 
+/// Routes an unpinned multi-monitor instruction turn on `pool_ctrl`:
+/// 1. Sub-millisecond local compositor routing (`is_strong_local_match`) when matched in pool.
+/// 2. Visual `GeminiDecisionMonitor::select_monitor_async` over captured thumbnails (no mutex held across `.await`).
+/// 3. Fallback to compositor `focused_output` (if in pool) or keeping the current active output.
+///
+/// # Errors
+///
+/// Returns [`PortError`] if switching the active output on `pool_ctrl` fails.
+pub fn route_output_pool_turn<C, A, O>(
+    pool_ctrl: &OutputPoolController<C, A, O>,
+    snapshot: Option<&CompositorSnapshot>,
+    decision_monitor: Option<&GeminiDecisionMonitor>,
+    runtime: &tokio::runtime::Handle,
+    instruction: &str,
+) -> Result<Option<OutputId>, PortError>
+where
+    C: ScreenCapture,
+    O: OverlaySurface,
+{
+    if pool_ctrl.len() <= 1 {
+        return Ok(pool_ctrl.active_output());
+    }
+
+    let available = pool_ctrl.output_ids();
+    let local_target = snapshot.and_then(|snap| route_instruction_to_monitor(snap, instruction));
+    if let Some(target) = local_target.as_ref()
+        && is_strong_local_match(target)
+        && available.contains(&target.output)
+    {
+        pool_ctrl.select_active(&target.output)?;
+        return Ok(Some(target.output.clone()));
+    }
+
+    if let Some(monitor) = decision_monitor {
+        return route_via_decision_monitor(
+            pool_ctrl,
+            monitor,
+            runtime,
+            instruction,
+            snapshot,
+            &available,
+        );
+    }
+
+    select_focused_fallback(pool_ctrl, snapshot, &available)
+}
+
+fn route_via_decision_monitor<C, A, O>(
+    pool_ctrl: &OutputPoolController<C, A, O>,
+    monitor: &GeminiDecisionMonitor,
+    runtime: &tokio::runtime::Handle,
+    instruction: &str,
+    snapshot: Option<&CompositorSnapshot>,
+    available: &[OutputId],
+) -> Result<Option<OutputId>, PortError>
+where
+    C: ScreenCapture,
+    O: OverlaySurface,
+{
+    match capture_and_select_monitor(pool_ctrl, monitor, runtime, instruction, available) {
+        Ok(Some(chosen)) => {
+            pool_ctrl.select_active(&chosen)?;
+            Ok(Some(chosen))
+        }
+        Ok(None) => select_focused_fallback(pool_ctrl, snapshot, available),
+        Err(err) if is_cancellation_error(&err) => Err(err),
+        Err(err) => {
+            warn!(
+                error = %err,
+                "decision monitor output selection failed; falling back to focused output"
+            );
+            select_focused_fallback(pool_ctrl, snapshot, available)
+        }
+    }
+}
+
+fn is_cancellation_error(err: &PortError) -> bool {
+    err.message == "cancelled" || err.message.contains("cancelled by takeover or shutdown")
+}
+
+fn capture_and_select_monitor<C, A, O>(
+    pool_ctrl: &OutputPoolController<C, A, O>,
+    monitor: &GeminiDecisionMonitor,
+    runtime: &tokio::runtime::Handle,
+    instruction: &str,
+    available: &[OutputId],
+) -> Result<Option<OutputId>, PortError>
+where
+    C: ScreenCapture,
+{
+    let mut candidates = pool_ctrl.capture_thumbnails()?;
+    candidates.retain(|(id, _)| available.contains(id));
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let target = runtime.block_on(monitor.select_monitor_async(&candidates, instruction))?;
+    Ok(available.contains(&target.output).then_some(target.output))
+}
+
+fn select_focused_fallback<C, A, O>(
+    pool_ctrl: &OutputPoolController<C, A, O>,
+    snapshot: Option<&CompositorSnapshot>,
+    available: &[OutputId],
+) -> Result<Option<OutputId>, PortError>
+where
+    O: OverlaySurface,
+{
+    if let Some(focused) = snapshot.and_then(|snap| snap.focused_output.as_ref())
+        && available.contains(focused)
+    {
+        pool_ctrl.select_active(focused)?;
+        return Ok(Some(focused.clone()));
+    }
+    Ok(pool_ctrl.active_output())
+}
+
+fn build_output_pool(
+    arming: ArmingMode,
+    enable_overlay: bool,
+    explicit_output: Option<&str>,
+    runtime: &tokio::runtime::Handle,
+    streams: Vec<CapturedStreamHandle>,
+    snapshot: &CompositorSnapshot,
+) -> Result<OutputPool<CapturedStreamHandle, LiveActuator, WaylandOverlay>, PortError> {
+    if streams.is_empty() {
+        return Err(PortError::new(
+            "capture",
+            "portal returned no PipeWire streams",
+        ));
+    }
+    let geometries: Vec<_> = streams
+        .iter()
+        .map(|stream| {
+            let geom = stream.stream_geometry();
+            (geom.position, geom.size)
+        })
+        .collect();
+    let bound_ids = bind_output_ids(&snapshot.outputs, &geometries);
+    let mut bindings = Vec::with_capacity(streams.len());
+    for (capture, (id, geometry)) in streams.into_iter().zip(bound_ids) {
+        let overlay = connect_overlay(enable_overlay, Some(id.as_str()));
+        let actuator = connect_actuator(arming, runtime.clone(), Some(id.as_str()))?;
+        bindings.push(OutputBinding {
+            id,
+            geometry,
+            capture,
+            actuator,
+            overlay,
+        });
+    }
+    let pool = OutputPool::new(bindings).with_capture_switch_hook(|cap, shared_epoch| {
+        cap.attach_shared_damage_epoch(shared_epoch);
+    });
+    select_initial_output(&pool, explicit_output, snapshot.focused_output.as_ref())?;
+    Ok(pool)
+}
+
+fn select_initial_output<C, A, O: OverlaySurface>(
+    pool: &OutputPool<C, A, O>,
+    explicit_output: Option<&str>,
+    focused_output: Option<&OutputId>,
+) -> Result<(), PortError> {
+    if let Some(requested) = explicit_output.map(str::trim).filter(|s| !s.is_empty()) {
+        let target_id = OutputId::new(requested).ok_or_else(|| {
+            PortError::new("output", format!("invalid output identifier `{requested}`"))
+        })?;
+        return pool.select_active(&target_id).map_err(|_| {
+            let available: Vec<_> = pool
+                .output_ids()
+                .into_iter()
+                .map(|id| id.as_str().to_owned())
+                .collect();
+            PortError::new(
+                "output",
+                format!(
+                    "requested output `{requested}` was not found among captured streams [{}]",
+                    available.join(", ")
+                ),
+            )
+        });
+    }
+    if let Some(focused) = focused_output
+        && pool.output_ids().contains(focused)
+    {
+        pool.select_active(focused)?;
+    }
+    Ok(())
+}
+
 async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
     let runtime = tokio::runtime::Handle::current();
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -776,24 +978,34 @@ async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
     } else {
         None
     };
-    let inference = build_live_inference(
+    let (inference, decision_monitor) = build_live_inference(
         options.planner,
         options.decision_monitor,
         runtime.clone(),
         cancel_rx,
     )?;
-    let raw_capture = WaylandScreenCapture::connect().await?;
-    let target_output =
-        resolve_target_output(options.output.as_deref(), raw_capture.stream_geometry());
-    let damage_epoch = raw_capture.damage_epoch();
+    let streams = WaylandScreenCapture::connect_multi().await?;
+    let snapshot = query_active_snapshot_best_effort().unwrap_or_default();
+    let pinned_output = options
+        .output
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pool = build_output_pool(
+        options.arming,
+        options.enable_overlay,
+        pinned_output,
+        &runtime,
+        streams,
+        &snapshot,
+    )?;
+    let (pooled_capture, pooled_actuator, pooled_overlay, pool_ctrl) = pool.split();
     let capture = SpeculativeScreenCapture::new(
-        raw_capture,
+        pooled_capture,
         speech_signal,
-        damage_epoch,
+        pool_ctrl.damage_epoch(),
         DEFAULT_SPECULATIVE_FRAME_TTL,
     );
-    let overlay = connect_overlay(options.enable_overlay, target_output.as_deref());
-    let actuator = connect_actuator(options.arming, runtime, target_output.as_deref())?;
 
     let session = Session::with_takeover_profile(
         options.arming,
@@ -805,8 +1017,8 @@ async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
         session,
         capture,
         inference,
-        actuator,
-        overlay,
+        pooled_actuator,
+        pooled_overlay,
         cancel_tx,
     )?
     .with_max_turns(options.max_turns)
@@ -817,6 +1029,22 @@ async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
             cap.invalidate();
         }
     });
+    if pinned_output.is_none() && pool_ctrl.len() > 1 {
+        let hook_pool = pool_ctrl;
+        let hook_monitor = decision_monitor;
+        let hook_runtime = runtime;
+        daemon = daemon.with_before_instruction_hook(move |instruction| {
+            let live_snap = query_active_snapshot_best_effort();
+            let _ = route_output_pool_turn(
+                &hook_pool,
+                live_snap.as_ref(),
+                hook_monitor.as_ref(),
+                &hook_runtime,
+                instruction,
+            )?;
+            Ok(())
+        });
+    }
     if let Some(voice) = voice_source {
         daemon = daemon.with_voice_source(voice);
     }
@@ -1093,5 +1321,269 @@ mod tests {
         assert_eq!(output.as_deref(), Some("DP-2"));
         assert!(Cli::try_parse_from(["wingsuit", "mcp", "--armed", "--guide"]).is_err());
         assert!(Cli::try_parse_from(["wingsuit", "mcp", "--armed", "--dry-run"]).is_err());
+    }
+
+    mod routing_tests {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tokio::sync::watch;
+        use wingsuit_core::{
+            Annotation, DesktopAction, Frame, InputActuator, MonitorGeometry, OutputId,
+            OutputTransform, OverlaySurface, PortError, ScreenCapture,
+        };
+
+        use super::super::{
+            DecisionConfig, GeminiDecisionMonitor, OutputBinding, OutputPool, SecretKey,
+            route_output_pool_turn, select_initial_output,
+        };
+        use crate::desktop::compositor_ipc::{
+            CompositorSnapshot, CompositorWindow, CompositorWorkspace,
+        };
+
+        struct FakeCapture {
+            tag: &'static str,
+        }
+
+        impl ScreenCapture for FakeCapture {
+            fn next_frame(&mut self) -> Result<Frame, PortError> {
+                Ok(Frame {
+                    width: 1920,
+                    height: 1080,
+                    timestamp_ms: 1,
+                    encoded_bytes: self.tag.as_bytes().to_vec(),
+                    mime_type: "image/jpeg".into(),
+                    cursor: None,
+                    damage: vec![],
+                })
+            }
+        }
+
+        #[derive(Default)]
+        struct FakeActuator;
+
+        impl InputActuator for FakeActuator {
+            fn execute(&mut self, _action: &DesktopAction) -> Result<(), PortError> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct FakeOverlay;
+
+        impl OverlaySurface for FakeOverlay {
+            fn render(&mut self, _annotations: &[Annotation]) -> Result<(), PortError> {
+                Ok(())
+            }
+
+            fn clear(&mut self) -> Result<(), PortError> {
+                Ok(())
+            }
+        }
+
+        fn make_monitor(name: &str, x: i32) -> MonitorGeometry {
+            MonitorGeometry {
+                id: OutputId::new(name).expect("valid id"),
+                logical_x: x,
+                logical_y: 0,
+                logical_width: 1920,
+                logical_height: 1080,
+                physical_width: 1920,
+                physical_height: 1080,
+                scale_milli: 1000,
+                transform: OutputTransform::Normal,
+            }
+        }
+
+        fn make_test_pool() -> OutputPool<FakeCapture, FakeActuator, FakeOverlay> {
+            OutputPool::new(vec![
+                OutputBinding {
+                    id: OutputId::new("DP-1").expect("dp1"),
+                    geometry: Some(make_monitor("DP-1", 0)),
+                    capture: FakeCapture { tag: "DP-1" },
+                    actuator: FakeActuator,
+                    overlay: FakeOverlay,
+                },
+                OutputBinding {
+                    id: OutputId::new("DP-2").expect("dp2"),
+                    geometry: Some(make_monitor("DP-2", 1920)),
+                    capture: FakeCapture { tag: "DP-2" },
+                    actuator: FakeActuator,
+                    overlay: FakeOverlay,
+                },
+            ])
+        }
+
+        fn make_snapshot() -> CompositorSnapshot {
+            CompositorSnapshot {
+                outputs: vec![make_monitor("DP-1", 0), make_monitor("DP-2", 1920)],
+                workspaces: vec![
+                    CompositorWorkspace {
+                        id: 1,
+                        output: OutputId::new("DP-1"),
+                        is_active: true,
+                        is_focused: false,
+                    },
+                    CompositorWorkspace {
+                        id: 2,
+                        output: OutputId::new("DP-2"),
+                        is_active: true,
+                        is_focused: true,
+                    },
+                ],
+                windows: vec![CompositorWindow {
+                    id: 10,
+                    title: Some("Mozilla Firefox".into()),
+                    app_id: Some("org.mozilla.firefox".into()),
+                    workspace_id: Some(1),
+                    is_focused: false,
+                }],
+                focused_output: OutputId::new("DP-2"),
+            }
+        }
+
+        async fn spawn_mock_decision_server(
+            replies: Vec<(&'static str, &'static str)>,
+        ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_srv = Arc::clone(&hits);
+            let handle = tokio::spawn(async move {
+                for (status, body) in replies {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0_u8; 8192];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            (format!("http://{addr}/v1beta"), hits, handle)
+        }
+
+        fn build_mock_monitor(
+            base_url: String,
+            handle: tokio::runtime::Handle,
+        ) -> GeminiDecisionMonitor {
+            let config = DecisionConfig {
+                base_url,
+                ..DecisionConfig::default()
+            };
+            GeminiDecisionMonitor::new(config, SecretKey::new("test-key").expect("key"), handle)
+                .expect("monitor")
+        }
+
+        #[test]
+        fn select_initial_output_pins_valid_rejects_unknown_and_defaults_to_focused() {
+            let pool = make_test_pool();
+            let dp2 = OutputId::new("DP-2").expect("dp2");
+
+            select_initial_output(&pool, None, Some(&dp2)).expect("focused fallback");
+            assert_eq!(pool.active_output(), Some(dp2));
+
+            select_initial_output(&pool, Some("DP-1"), None).expect("pinned dp1");
+            assert_eq!(
+                pool.active_output().as_ref().map(OutputId::as_str),
+                Some("DP-1")
+            );
+
+            let err = select_initial_output(&pool, Some("HDMI-A-9"), None)
+                .expect_err("unknown output must fail");
+            assert!(err.to_string().contains("HDMI-A-9"));
+            assert!(err.to_string().contains("DP-1"));
+        }
+
+        #[test]
+        fn route_output_pool_turn_prefers_local_ipc_then_decision_monitor_and_falls_back_on_error()
+        {
+            let rt = tokio::runtime::Runtime::new().expect("rt");
+            let (base_url, hits, srv) = rt.block_on(spawn_mock_decision_server(vec![
+                (
+                    "200 OK",
+                    r#"{"answers":{"target_monitor":{"choice":"DP-1"}}}"#,
+                ),
+                (
+                    "503 Service Unavailable",
+                    r#"{"error":{"message":"overloaded"}}"#,
+                ),
+            ]));
+            let monitor = build_mock_monitor(base_url, rt.handle().clone());
+            let pool = make_test_pool();
+            let ctrl = pool.controller();
+            let snap = make_snapshot();
+
+            // 1. Strong local match routes in < 1 ms with zero Decision API HTTP calls.
+            let chosen = route_output_pool_turn(
+                &ctrl,
+                Some(&snap),
+                Some(&monitor),
+                rt.handle(),
+                "click in firefox",
+            )
+            .expect("local match");
+            assert_eq!(chosen.as_ref().map(OutputId::as_str), Some("DP-1"));
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+            // 2. Weak focus fallback triggers Decision API visual selection -> switches to DP-1.
+            ctrl.select_active(&OutputId::new("DP-2").expect("dp2"))
+                .expect("reset dp2");
+            let chosen = route_output_pool_turn(
+                &ctrl,
+                Some(&snap),
+                Some(&monitor),
+                rt.handle(),
+                "scroll down",
+            )
+            .expect("visual selection");
+            assert_eq!(chosen.as_ref().map(OutputId::as_str), Some("DP-1"));
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+            // 3. Decision API HTTP 503 warns and falls back to compositor focused_output (DP-2).
+            let chosen = route_output_pool_turn(
+                &ctrl,
+                Some(&snap),
+                Some(&monitor),
+                rt.handle(),
+                "scroll down",
+            )
+            .expect("fallback on error");
+            assert_eq!(chosen.as_ref().map(OutputId::as_str), Some("DP-2"));
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+            srv.abort();
+        }
+
+        #[test]
+        fn route_output_pool_turn_propagates_cancellation_without_switching() {
+            let rt = tokio::runtime::Runtime::new().expect("rt");
+            let (_cancel_tx, cancel_rx) = watch::channel(true);
+            let monitor =
+                build_mock_monitor("http://127.0.0.1:9/v1beta".into(), rt.handle().clone())
+                    .with_cancel(cancel_rx);
+            let pool = make_test_pool();
+            let ctrl = pool.controller();
+            let snap = make_snapshot();
+
+            let err = route_output_pool_turn(
+                &ctrl,
+                Some(&snap),
+                Some(&monitor),
+                rt.handle(),
+                "scroll down",
+            )
+            .expect_err("cancelled decision monitor must propagate");
+            assert!(err.message.contains("cancelled"));
+            assert_eq!(
+                ctrl.active_output().as_ref().map(OutputId::as_str),
+                Some("DP-1")
+            );
+        }
     }
 }
