@@ -11,9 +11,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, watch};
 use tracing::{debug, info, instrument, warn};
 use wingsuit_core::{
-    Annotation, DesktopAction, InferenceBackend, InputActuator, MultiTurnBudget, OverlaySurface,
-    PortError, ScreenCapture, Session, SessionActivity, SessionOutcome, SessionPhase,
-    SessionSnapshot,
+    ActionHistoryEntry, DesktopAction, Frame, InferenceBackend, InputActuator, MultiTurnBudget,
+    MultiTurnProgress, OverlaySurface, PortError, ScreenCapture, Session, SessionActivity,
+    SessionOutcome, SessionPhase, SessionSnapshot,
 };
 
 use crate::daemon::control::{
@@ -148,6 +148,10 @@ type SpeechCaptureHook<C> = Box<dyn FnMut(&mut C, bool) + Send>;
 /// Hook invoked on the session worker before planning an instruction (e.g., monitor routing).
 pub type BeforeInstructionHook = Box<dyn FnMut(&str) -> Result<(), PortError> + Send>;
 
+/// Hook invoked after an actuating turn when budget remains to check whether the goal is complete.
+pub type GoalCompletionHook =
+    Box<dyn FnMut(&Frame, &str, &[ActionHistoryEntry]) -> Result<bool, PortError> + Send>;
+
 struct SessionWorker<C, I, A, O> {
     session: Session,
     capture: C,
@@ -156,6 +160,7 @@ struct SessionWorker<C, I, A, O> {
     overlay: O,
     on_speech_capture: Option<SpeechCaptureHook<C>>,
     on_before_instruction: Option<BeforeInstructionHook>,
+    on_goal_completed: Option<GoalCompletionHook>,
     max_turns: usize,
     started_at: Instant,
     shared: Arc<SharedState>,
@@ -193,9 +198,7 @@ where
         if self.session.snapshot().phase != SessionPhase::Idle {
             return;
         }
-        let _ = self.overlay.render(&[Annotation::TextBanner {
-            text: format!("[{}] listening...", SessionActivity::Listening.label()),
-        }]);
+        let _ = self.overlay.set_activity(SessionActivity::Listening);
         if let Some(hook) = self.on_speech_capture.as_mut() {
             hook(&mut self.capture, true);
         }
@@ -206,7 +209,7 @@ where
             hook(&mut self.capture, false);
         }
         if self.session.snapshot().phase == SessionPhase::Idle {
-            let _ = self.overlay.clear();
+            let _ = self.overlay.set_activity(SessionActivity::Idle);
         }
     }
 
@@ -314,6 +317,7 @@ where
         let turn_started = Instant::now();
         let shared = Arc::clone(&self.shared);
         let started_at = self.started_at;
+        let on_goal_completed = &mut self.on_goal_completed;
         let result = self.session.run_multi_turn_with_hooks(
             instruction,
             MultiTurnBudget::new(self.max_turns),
@@ -323,10 +327,15 @@ where
             &mut self.overlay,
             || shared.take_abort_reason(),
             |_| u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
-            |_| Ok(!shared.is_shutdown()),
+            |progress, capture| {
+                evaluate_goal_completion(&shared, on_goal_completed.as_mut(), progress, capture)
+            },
         );
         match result {
             Ok(report) => {
+                if let Some(outcome) = self.handle_pending_takeover()? {
+                    return Ok(outcome);
+                }
                 let mut timings = report.timings;
                 timings.total_ms =
                     u64::try_from(turn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -352,6 +361,37 @@ where
     }
 }
 
+fn evaluate_goal_completion<C: ScreenCapture>(
+    shared: &SharedState,
+    hook: Option<&mut GoalCompletionHook>,
+    progress: &MultiTurnProgress<'_>,
+    capture: &mut C,
+) -> Result<bool, PortError> {
+    if shared.is_shutdown() {
+        return Ok(false);
+    }
+    let Some(check_goal) = hook else {
+        return Ok(true);
+    };
+    let frame = capture.next_frame()?;
+    match check_goal(&frame, progress.instruction, progress.history) {
+        Ok(completed) => Ok(!completed),
+        Err(err) if is_cancellation_error(&err) || shared.is_shutdown() => Err(err),
+        Err(err) => {
+            warn!(
+                error = %err,
+                turns_executed = progress.turns_executed,
+                "goal completion check failed; continuing within turn budget"
+            );
+            Ok(true)
+        }
+    }
+}
+
+fn is_cancellation_error(err: &PortError) -> bool {
+    err.message == "cancelled" || err.message.contains("cancelled by takeover or shutdown")
+}
+
 /// Long-lived daemon serving [`ControlRequest`]s against concrete or fake ports.
 pub struct DaemonServer<C, I, A, O> {
     session: Option<Session>,
@@ -362,6 +402,7 @@ pub struct DaemonServer<C, I, A, O> {
     voice: Option<Box<dyn VoiceDirectiveSource + Send>>,
     on_speech_capture: Option<SpeechCaptureHook<C>>,
     on_before_instruction: Option<BeforeInstructionHook>,
+    on_goal_completed: Option<GoalCompletionHook>,
     max_turns: usize,
     socket_path: PathBuf,
     listener: UnixListener,
@@ -440,6 +481,7 @@ where
             voice: None,
             on_speech_capture: None,
             on_before_instruction: None,
+            on_goal_completed: None,
             max_turns: 1,
             socket_path,
             listener,
@@ -480,6 +522,19 @@ where
         hook: impl FnMut(&str) -> Result<(), PortError> + Send + 'static,
     ) -> Self {
         self.on_before_instruction = Some(Box::new(hook));
+        self
+    }
+
+    /// Registers an optional hook run after an actuating turn when budget remains to check whether
+    /// the user's goal is already completed (`Ok(true)` stops early).
+    #[must_use]
+    pub fn with_goal_completion_hook(
+        mut self,
+        hook: impl FnMut(&Frame, &str, &[ActionHistoryEntry]) -> Result<bool, PortError>
+        + Send
+        + 'static,
+    ) -> Self {
+        self.on_goal_completed = Some(Box::new(hook));
         self
     }
 
@@ -571,6 +626,7 @@ where
             overlay,
             on_speech_capture: self.on_speech_capture.take(),
             on_before_instruction: self.on_before_instruction.take(),
+            on_goal_completed: self.on_goal_completed.take(),
             max_turns: self.max_turns,
             started_at: Instant::now(),
             shared: Arc::clone(&self.shared),
@@ -801,18 +857,22 @@ mod tests {
 
     use tokio::sync::watch;
     use wingsuit_core::{
-        Annotation, ArmingMode, DesktopAction, Frame, InferenceBackend, MouseButton,
+        Annotation, ArmingMode, DesktopAction, Frame, InferenceBackend, InputActuator, MouseButton,
         OverlaySurface, PortError, ProposedStep, ProviderSafetyHint, SafetyGate, ScreenCapture,
-        Session, SessionPhase, TurnRequest, TurnResponse, ViewportPoint,
+        Session, SessionActivity, SessionPhase, TurnRequest, TurnResponse, ViewportPoint,
     };
 
-    use super::{DryRunNoopActuator, SessionWorker, SharedState};
+    use super::{DryRunNoopActuator, SessionWorker, SharedState, WorkerCommand};
     use crate::daemon::control::ControlRequest;
 
-    struct DummyCapture;
+    #[derive(Default)]
+    struct DummyCapture {
+        calls: Arc<AtomicUsize>,
+    }
 
     impl ScreenCapture for DummyCapture {
         fn next_frame(&mut self) -> Result<Frame, PortError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(Frame {
                 width: 1280,
                 height: 720,
@@ -839,6 +899,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingOverlay {
         renders: Vec<Vec<Annotation>>,
+        activities: Vec<SessionActivity>,
     }
 
     impl OverlaySurface for RecordingOverlay {
@@ -849,6 +910,12 @@ mod tests {
 
         fn clear(&mut self) -> Result<(), PortError> {
             self.renders.push(Vec::new());
+            self.activities.push(SessionActivity::Idle);
+            Ok(())
+        }
+
+        fn set_activity(&mut self, activity: SessionActivity) -> Result<(), PortError> {
+            self.activities.push(activity);
             Ok(())
         }
     }
@@ -888,7 +955,7 @@ mod tests {
         let hook_counter = Arc::clone(&hook_calls);
         let mut worker = SessionWorker {
             session,
-            capture: DummyCapture,
+            capture: DummyCapture::default(),
             inference: CountingInference {
                 calls: Arc::clone(&inference_calls),
             },
@@ -902,6 +969,7 @@ mod tests {
                 }
                 Ok(())
             })),
+            on_goal_completed: None,
             max_turns: 1,
             started_at: Instant::now(),
             shared,
@@ -933,7 +1001,7 @@ mod tests {
         let hook_shared = Arc::clone(&shared);
         let mut worker = SessionWorker {
             session,
-            capture: DummyCapture,
+            capture: DummyCapture::default(),
             inference: CountingInference {
                 calls: Arc::clone(&inference_calls),
             },
@@ -944,6 +1012,7 @@ mod tests {
                 let _ = hook_shared.record_abort("Super+Escape".into());
                 Err(PortError::new("decision", "cancelled"))
             })),
+            on_goal_completed: None,
             max_turns: 1,
             started_at: Instant::now(),
             shared,
@@ -995,7 +1064,7 @@ mod tests {
         let hook_counter = Arc::clone(&hook_calls);
         let mut paused_worker = SessionWorker {
             session,
-            capture: DummyCapture,
+            capture: DummyCapture::default(),
             inference: CountingInference {
                 calls: Arc::clone(&inference_calls),
             },
@@ -1006,6 +1075,7 @@ mod tests {
                 hook_counter.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             })),
+            on_goal_completed: None,
             max_turns: 1,
             started_at: Instant::now(),
             shared,
@@ -1051,7 +1121,7 @@ mod tests {
 
         let mut confirm_worker = SessionWorker {
             session: confirm_session,
-            capture: DummyCapture,
+            capture: DummyCapture::default(),
             inference: ConfirmInference {
                 calls: Arc::clone(&confirm_inference_calls),
             },
@@ -1062,6 +1132,7 @@ mod tests {
                 confirm_hook_counter.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             })),
+            on_goal_completed: None,
             max_turns: 1,
             started_at: Instant::now(),
             shared: confirm_shared,
@@ -1085,5 +1156,195 @@ mod tests {
             ),
             (SessionPhase::AwaitingConfirmation.as_str(), 1, 2)
         );
+    }
+
+    struct ClickInference {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl InferenceBackend for ClickInference {
+        fn plan_turn(&mut self, _request: &TurnRequest) -> Result<TurnResponse, PortError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(TurnResponse {
+                steps: vec![ProposedStep {
+                    call_id: Some("c1".into()),
+                    tool_name: Some("click_at".into()),
+                    action: DesktopAction::Click {
+                        at: ViewportPoint::CENTER,
+                        button: MouseButton::Left,
+                    },
+                    intent: "click center".into(),
+                    provider_safety: ProviderSafetyHint::Regular,
+                }],
+                annotations: vec![],
+                message: None,
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct NoopActuator;
+
+    impl InputActuator for NoopActuator {
+        fn execute(&mut self, _action: &DesktopAction) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn speech_onset_and_ended_drive_overlay_activity_without_center_banner() {
+        let session = Session::new(ArmingMode::DryRun, SafetyGate::standard());
+        let (cancel_tx, _) = watch::channel(false);
+        let shared = Arc::new(SharedState::new(session.snapshot(), cancel_tx));
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(WorkerCommand::SpeechOnset).expect("send onset");
+        tx.send(WorkerCommand::SpeechEnded).expect("send ended");
+        tx.send(WorkerCommand::Shutdown).expect("send shutdown");
+
+        let mut worker = SessionWorker {
+            session,
+            capture: DummyCapture::default(),
+            inference: CountingInference {
+                calls: Arc::new(AtomicUsize::new(0)),
+            },
+            actuator: DryRunNoopActuator,
+            overlay: RecordingOverlay::default(),
+            on_speech_capture: None,
+            on_before_instruction: None,
+            on_goal_completed: None,
+            max_turns: 1,
+            started_at: Instant::now(),
+            shared,
+        };
+
+        // Call handlers directly so we can inspect overlay state after the run.
+        worker.handle_speech_onset();
+        worker.handle_speech_ended();
+        assert_eq!(
+            worker.overlay.activities,
+            vec![SessionActivity::Listening, SessionActivity::Idle]
+        );
+        assert_eq!(worker.overlay.renders.len(), 0);
+        drop(rx);
+    }
+
+    #[test]
+    fn goal_completion_hook_skips_extra_capture_when_none() {
+        let capture_calls_no_hook = Arc::new(AtomicUsize::new(0));
+        let inference_calls_no_hook = Arc::new(AtomicUsize::new(0));
+        let session_no_hook = Session::new(ArmingMode::Armed, SafetyGate::standard());
+        let (cancel_tx, _) = watch::channel(false);
+        let shared_no_hook = Arc::new(SharedState::new(session_no_hook.snapshot(), cancel_tx));
+        let mut worker_no_hook = SessionWorker {
+            session: session_no_hook,
+            capture: DummyCapture {
+                calls: Arc::clone(&capture_calls_no_hook),
+            },
+            inference: ClickInference {
+                calls: Arc::clone(&inference_calls_no_hook),
+            },
+            actuator: NoopActuator,
+            overlay: RecordingOverlay::default(),
+            on_speech_capture: None,
+            on_before_instruction: None,
+            on_goal_completed: None,
+            max_turns: 3,
+            started_at: Instant::now(),
+            shared: shared_no_hook,
+        };
+        let reply_no_hook = worker_no_hook.handle_request(ControlRequest::Instruct {
+            instruction: "click three times".into(),
+        });
+        assert!(reply_no_hook.ok);
+        assert_eq!(inference_calls_no_hook.load(Ordering::SeqCst), 3);
+        assert_eq!(capture_calls_no_hook.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn goal_completion_hook_stops_early_and_continues_on_transient_errors() {
+        let capture_calls = Arc::new(AtomicUsize::new(0));
+        let inference_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_counter = Arc::clone(&hook_calls);
+        let session = Session::new(ArmingMode::Armed, SafetyGate::standard());
+        let (cancel_tx, _) = watch::channel(false);
+        let shared = Arc::new(SharedState::new(session.snapshot(), cancel_tx));
+        let mut worker = SessionWorker {
+            session,
+            capture: DummyCapture {
+                calls: Arc::clone(&capture_calls),
+            },
+            inference: ClickInference {
+                calls: Arc::clone(&inference_calls),
+            },
+            actuator: NoopActuator,
+            overlay: RecordingOverlay::default(),
+            on_speech_capture: None,
+            on_before_instruction: None,
+            on_goal_completed: Some(Box::new(move |_frame, _instr, history| {
+                let n = hook_counter.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(history.len(), n + 1);
+                if n == 0 {
+                    return Err(PortError::new("decision", "HTTP 503"));
+                }
+                Ok(true)
+            })),
+            max_turns: 4,
+            started_at: Instant::now(),
+            shared,
+        };
+        let reply = worker.handle_request(ControlRequest::Instruct {
+            instruction: "open menu".into(),
+        });
+        assert!(reply.ok);
+        assert_eq!(reply.state, SessionPhase::Idle.as_str());
+        assert_eq!(inference_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(capture_calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn abort_during_goal_completion_preserves_paused_by_takeover_on_ok_and_cancel() {
+        for return_ok_true in [true, false] {
+            let session = Session::new(ArmingMode::Armed, SafetyGate::standard());
+            let (cancel_tx, _) = watch::channel(false);
+            let shared = Arc::new(SharedState::new(session.snapshot(), cancel_tx));
+            let hook_shared = Arc::clone(&shared);
+            let inference_calls = Arc::new(AtomicUsize::new(0));
+            let mut worker = SessionWorker {
+                session,
+                capture: DummyCapture::default(),
+                inference: ClickInference {
+                    calls: Arc::clone(&inference_calls),
+                },
+                actuator: NoopActuator,
+                overlay: RecordingOverlay::default(),
+                on_speech_capture: None,
+                on_before_instruction: None,
+                on_goal_completed: Some(Box::new(move |_frame, _instr, _history| {
+                    let _ = hook_shared.record_abort("Super+Escape".into());
+                    if return_ok_true {
+                        Ok(true)
+                    } else {
+                        Err(PortError::new("decision", "cancelled"))
+                    }
+                })),
+                max_turns: 4,
+                started_at: Instant::now(),
+                shared: Arc::clone(&shared),
+            };
+
+            let reply = worker.handle_request(ControlRequest::Instruct {
+                instruction: "click repeatedly".into(),
+            });
+            assert!(reply.ok);
+            assert_eq!(reply.state, SessionPhase::PausedByTakeover.as_str());
+            assert!(reply.message.contains("paused by takeover: Super+Escape"));
+            assert_eq!(
+                shared.status_reply().state,
+                SessionPhase::PausedByTakeover.as_str()
+            );
+            assert_eq!(inference_calls.load(Ordering::SeqCst), 1);
+        }
     }
 }

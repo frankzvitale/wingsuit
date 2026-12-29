@@ -27,8 +27,8 @@ pub use ports::{
 };
 pub use safety::{ArmingMode, ProviderSafetyHint, SafetyGate, SafetyVerdict};
 pub use session::{
-    DEFAULT_MAX_MULTI_TURNS, MAX_HISTORY_ENTRIES, MultiTurnBudget, MultiTurnReport, Session,
-    SessionOutcome, SessionPhase, SessionSnapshot, SessionState,
+    DEFAULT_MAX_MULTI_TURNS, MAX_HISTORY_ENTRIES, MultiTurnBudget, MultiTurnProgress,
+    MultiTurnReport, Session, SessionOutcome, SessionPhase, SessionSnapshot, SessionState,
 };
 pub use takeover::{
     ASSISTIVE_MAX_DRIFT_UNITS, ASSISTIVE_SETTLE_WINDOW_MS, CursorTakeoverDetector,

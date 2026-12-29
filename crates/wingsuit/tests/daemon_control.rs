@@ -2,13 +2,15 @@
 //! with fake ports (zero live desktop injection or live network calls).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use wingsuit::daemon::{ControlRequest, DaemonServer, send_control_request};
-use wingsuit::inference::DemoInference;
+use wingsuit::inference::{DecisionConfig, DemoInference, GeminiDecisionMonitor, SecretKey};
 use wingsuit_core::{
     Annotation, ArmingMode, DesktopAction, Frame, InferenceBackend, InputActuator, MouseButton,
     OverlaySurface, PortError, ProposedStep, ProviderSafetyHint, SafetyGate, ScreenCapture,
@@ -558,4 +560,201 @@ async fn armed_daemon_with_max_turns_runs_multiple_turns_until_budget() {
 
     let _ = shutdown_tx.send(());
     assert!(daemon_task.await.expect("daemon join").is_ok());
+}
+
+struct CountingClickInference {
+    calls: Arc<AtomicUsize>,
+}
+
+impl InferenceBackend for CountingClickInference {
+    fn plan_turn(&mut self, _request: &TurnRequest) -> Result<TurnResponse, PortError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(sample_click_response(ProviderSafetyHint::Regular))
+    }
+}
+
+#[tokio::test]
+async fn goal_completion_hook_stops_multi_turn_early_via_loopback_decision_server() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback decisions server");
+    let addr = listener.local_addr().expect("local addr");
+    let decision_hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&decision_hits);
+    let server_task = tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        hits_srv.fetch_add(1, Ordering::SeqCst);
+        let mut buf = [0_u8; 8192];
+        let n = stream.read(&mut buf).await.unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(req.contains("POST /v1beta/decisions"));
+        assert!(req.contains("goal_completed"));
+        let body = r#"{"answers":{"goal_completed":{"noul":0.95}}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+    });
+
+    let monitor = GeminiDecisionMonitor::new(
+        DecisionConfig {
+            base_url: format!("http://{addr}/v1beta"),
+            ..DecisionConfig::default()
+        },
+        SecretKey::new("test-key").expect("dummy key"),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("decision monitor");
+
+    let socket = temp_socket_path("goal-completion-e2e");
+    let actuator = SharedActuator::default();
+    let overlay = SharedOverlay::default();
+    let inference_calls = Arc::new(AtomicUsize::new(0));
+    let mut daemon = DaemonServer::bind(
+        socket.clone(),
+        Session::new(ArmingMode::Armed, SafetyGate::standard()),
+        FakeCapture,
+        CountingClickInference {
+            calls: Arc::clone(&inference_calls),
+        },
+        actuator.clone(),
+        overlay,
+    )
+    .expect("bind daemon")
+    .with_max_turns(4)
+    .with_goal_completion_hook(move |frame, instruction, history| {
+        monitor.check_goal_completed(frame, instruction, history)
+    });
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let daemon_task = tokio::spawn(async move { daemon.serve_until(shutdown_rx).await });
+
+    let reply = send_control_request(
+        &socket,
+        &ControlRequest::Instruct {
+            instruction: "open settings".into(),
+        },
+    )
+    .await
+    .expect("instruct reply");
+
+    assert!(reply.ok);
+    assert_eq!(reply.state, "idle");
+    assert_eq!(reply.message, "executed 1 action(s)");
+    assert_eq!(inference_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(decision_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(actuator.executed.lock().expect("lock").len(), 1);
+
+    let _ = shutdown_tx.send(());
+    assert!(daemon_task.await.expect("daemon join").is_ok());
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn abort_during_goal_completion_check_preserves_paused_by_takeover() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback decisions server");
+    let addr = listener.local_addr().expect("local addr");
+    let (decision_started_tx, decision_started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = [0_u8; 4096];
+        let _ = stream.read(&mut buf).await;
+        let _ = decision_started_tx.send(());
+        let _ = release_rx.await;
+    });
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let monitor = GeminiDecisionMonitor::new(
+        DecisionConfig {
+            base_url: format!("http://{addr}/v1beta"),
+            ..DecisionConfig::default()
+        },
+        SecretKey::new("test-key").expect("dummy key"),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("decision monitor")
+    .with_cancel(cancel_rx);
+
+    let socket = temp_socket_path("abort-during-completion");
+    let actuator = SharedActuator::default();
+    let overlay = SharedOverlay::default();
+    let inference_calls = Arc::new(AtomicUsize::new(0));
+    let mut daemon = DaemonServer::bind_with_cancel(
+        socket.clone(),
+        Session::new(ArmingMode::Armed, SafetyGate::standard()),
+        FakeCapture,
+        CountingClickInference {
+            calls: Arc::clone(&inference_calls),
+        },
+        actuator.clone(),
+        overlay,
+        cancel_tx,
+    )
+    .expect("bind daemon")
+    .with_max_turns(4)
+    .with_goal_completion_hook(move |frame, instruction, history| {
+        monitor.check_goal_completed(frame, instruction, history)
+    });
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let daemon_task = tokio::spawn(async move { daemon.serve_until(shutdown_rx).await });
+
+    let instruct_socket = socket.clone();
+    let instruct_task = tokio::spawn(async move {
+        send_control_request(
+            &instruct_socket,
+            &ControlRequest::Instruct {
+                instruction: "complete multi-turn task".into(),
+            },
+        )
+        .await
+    });
+
+    decision_started_rx
+        .await
+        .expect("goal completion request must start after turn 1");
+
+    let abort_reply = send_control_request(
+        &socket,
+        &ControlRequest::Abort {
+            reason: Some("Super+Escape".into()),
+        },
+    )
+    .await
+    .expect("abort reply");
+    assert!(abort_reply.ok);
+    assert_eq!(abort_reply.state, "paused_by_takeover");
+
+    let instruct_reply = tokio::time::timeout(Duration::from_secs(2), instruct_task)
+        .await
+        .expect("abort must cancel in-flight goal completion immediately")
+        .expect("instruct join")
+        .expect("instruct reply");
+    assert!(instruct_reply.ok);
+    assert_eq!(instruct_reply.state, "paused_by_takeover");
+    assert!(
+        instruct_reply
+            .message
+            .contains("paused by takeover: Super+Escape")
+    );
+    assert_eq!(inference_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(actuator.executed.lock().expect("lock").len(), 1);
+
+    let status_reply = send_control_request(&socket, &ControlRequest::Status)
+        .await
+        .expect("status reply");
+    assert_eq!(status_reply.state, "paused_by_takeover");
+
+    let _ = release_tx.send(());
+    let _ = shutdown_tx.send(());
+    assert!(daemon_task.await.expect("daemon join").is_ok());
+    server_task.abort();
 }

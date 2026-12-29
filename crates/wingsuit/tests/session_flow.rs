@@ -3,9 +3,10 @@
 use std::collections::VecDeque;
 
 use wingsuit_core::{
-    Annotation, ArmingMode, DesktopAction, Frame, InferenceBackend, InputActuator, MouseButton,
-    MultiTurnBudget, OverlaySurface, PortError, ProposedStep, ProviderSafetyHint, SafetyGate,
-    ScreenCapture, Session, SessionOutcome, SessionState, TakeoverProfile, TurnRequest,
+    ActionExecutionStatus, Annotation, ArmingMode, DesktopAction, Frame, InferenceBackend,
+    InputActuator, MouseButton, MultiTurnBudget, MultiTurnProgress, MultiTurnReport,
+    OverlaySurface, PortError, ProposedStep, ProviderSafetyHint, SafetyGate, ScreenCapture,
+    Session, SessionActivity, SessionOutcome, SessionState, TakeoverProfile, TurnRequest,
     TurnResponse, ViewportPoint, ViewportRect,
 };
 
@@ -35,6 +36,7 @@ impl InputActuator for FakeActuator {
 struct FakeOverlay {
     last_rendered: Vec<Annotation>,
     cleared: bool,
+    activities: Vec<SessionActivity>,
 }
 
 impl OverlaySurface for FakeOverlay {
@@ -47,6 +49,12 @@ impl OverlaySurface for FakeOverlay {
     fn clear(&mut self) -> Result<(), PortError> {
         self.last_rendered.clear();
         self.cleared = true;
+        self.activities.push(SessionActivity::Idle);
+        Ok(())
+    }
+
+    fn set_activity(&mut self, activity: SessionActivity) -> Result<(), PortError> {
+        self.activities.push(activity);
         Ok(())
     }
 }
@@ -495,7 +503,7 @@ fn multi_turn_loop_stops_on_completion_and_question_prompt() {
             &mut rig.overlay,
             || None,
             |ts| ts,
-            |_| Ok(true),
+            |_, _| Ok(true),
         )
         .expect("multi-turn completes");
     assert_eq!(report.turns, 3);
@@ -530,7 +538,7 @@ fn multi_turn_loop_stops_on_completion_and_question_prompt() {
             &mut rig.overlay,
             || None,
             |ts| ts,
-            |_| Ok(true),
+            |_, _| Ok(true),
         )
         .expect("question stops loop");
     assert_eq!(q_report.turns, 1);
@@ -616,7 +624,7 @@ fn multi_turn_polls_takeover_between_turns_and_reports_zero_turns_when_already_p
                 }
             },
             |ts| ts,
-            |_| Ok(true),
+            |_, _| Ok(true),
         )
         .expect("takeover between turns");
     assert!(matches!(
@@ -636,7 +644,7 @@ fn multi_turn_polls_takeover_between_turns_and_reports_zero_turns_when_already_p
             &mut rig.overlay,
             || None,
             |ts| ts,
-            |_| Ok(true),
+            |_, _| Ok(true),
         )
         .expect("already paused");
     assert_eq!(already_paused.turns, 0);
@@ -676,4 +684,290 @@ fn guide_mode_ignores_physical_cursor_movement_and_cloud_turn_resets_local_repea
     rig.inference.response = TurnResponse::default();
     assert_eq!(rig.run("again"), Ok(SessionOutcome::Guided { count: 0 }));
     assert_eq!(rig.session.snapshot().phase.activity().label(), "Idle");
+}
+
+fn three_step_click_sequence() -> SequenceInference {
+    SequenceInference {
+        turns: VecDeque::from([
+            TurnResponse {
+                steps: vec![click_step(
+                    point(150, 250),
+                    "Click first button",
+                    ProviderSafetyHint::Regular,
+                )],
+                annotations: vec![],
+                message: None,
+            },
+            TurnResponse {
+                steps: vec![click_step(
+                    point(350, 450),
+                    "Click second button",
+                    ProviderSafetyHint::Regular,
+                )],
+                annotations: vec![],
+                message: None,
+            },
+            TurnResponse {
+                steps: vec![click_step(
+                    point(550, 650),
+                    "Should never execute",
+                    ProviderSafetyHint::Regular,
+                )],
+                annotations: vec![],
+                message: None,
+            },
+        ]),
+        calls: 0,
+    }
+}
+
+fn record_early_stop_progress(
+    progress: &MultiTurnProgress<'_>,
+    capture: &mut FakeCapture,
+    observed_turns: &mut Vec<usize>,
+    observed_histories: &mut Vec<usize>,
+) -> Result<bool, PortError> {
+    assert_eq!(progress.instruction, "finish two-step goal");
+    observed_turns.push(progress.turns_executed);
+    observed_histories.push(progress.history.len());
+    let frame = capture.next_frame()?;
+    assert_eq!(frame.width, 1920);
+    capture.frame.timestamp_ms = capture.frame.timestamp_ms.saturating_add(10);
+    Ok(progress.turns_executed < 2)
+}
+
+fn assert_early_stop_outcome(rig: &FakeRig, seq: &SequenceInference, report: &MultiTurnReport) {
+    assert_eq!(report.turns, 2);
+    assert_eq!(report.total_actions, 2);
+    assert_eq!(report.outcome, SessionOutcome::Executed { count: 1 });
+    assert_eq!(seq.calls, 2);
+    assert_eq!(rig.actuator.executed.len(), 2);
+}
+
+fn assert_early_stop_observations(
+    rig: &FakeRig,
+    observed_turns: &[usize],
+    observed_histories: &[usize],
+) {
+    assert_eq!(observed_turns, [1, 2]);
+    assert_eq!(observed_histories, [1, 2]);
+    assert_eq!(rig.capture.frame.timestamp_ms, 62);
+    assert_eq!(
+        rig.inference.response.steps.len(),
+        0,
+        "dummy rig inference stayed unused"
+    );
+    assert_eq!(
+        rig.session.snapshot().history_len,
+        2,
+        "both turns recorded in history"
+    );
+}
+
+#[test]
+fn multi_turn_should_continue_receives_history_and_capture_and_stops_early_on_false() {
+    let mut rig = FakeRig::new(ArmingMode::Armed, TurnResponse::default());
+    let mut seq = three_step_click_sequence();
+
+    let mut observed_turns = Vec::new();
+    let mut observed_histories = Vec::new();
+    let report = rig
+        .session
+        .run_multi_turn_with_hooks(
+            "finish two-step goal",
+            MultiTurnBudget::new(4),
+            &mut rig.capture,
+            &mut seq,
+            &mut rig.actuator,
+            &mut rig.overlay,
+            || None,
+            |ts| ts,
+            |progress, capture| {
+                record_early_stop_progress(
+                    progress,
+                    capture,
+                    &mut observed_turns,
+                    &mut observed_histories,
+                )
+            },
+        )
+        .expect("early stop succeeds");
+
+    assert_early_stop_outcome(&rig, &seq, &report);
+    assert_early_stop_observations(&rig, &observed_turns, &observed_histories);
+}
+
+#[test]
+fn multi_turn_should_continue_sees_action_status_and_stops_on_first_turn() {
+    let mut rig = FakeRig::new(ArmingMode::Armed, TurnResponse::default());
+    let mut seq = SequenceInference {
+        turns: VecDeque::from([
+            TurnResponse {
+                steps: vec![click_step(
+                    point(200, 200),
+                    "Single action completes goal",
+                    ProviderSafetyHint::Regular,
+                )],
+                annotations: vec![],
+                message: None,
+            },
+            TurnResponse {
+                steps: vec![click_step(
+                    point(300, 300),
+                    "Unreachable turn 2",
+                    ProviderSafetyHint::Regular,
+                )],
+                annotations: vec![],
+                message: None,
+            },
+        ]),
+        calls: 0,
+    };
+
+    let report = rig
+        .session
+        .run_multi_turn_with_hooks(
+            "single step goal",
+            MultiTurnBudget::new(5),
+            &mut rig.capture,
+            &mut seq,
+            &mut rig.actuator,
+            &mut rig.overlay,
+            || None,
+            |ts| ts,
+            |progress, _| {
+                assert_eq!(progress.turns_executed, 1);
+                assert_eq!(progress.history.len(), 1);
+                assert_eq!(progress.history[0].intent, "Single action completes goal");
+                assert_eq!(progress.history[0].status, ActionExecutionStatus::Executed);
+                Ok(false)
+            },
+        )
+        .expect("single-turn early stop succeeds");
+
+    assert_eq!(report.turns, 1);
+    assert_eq!(report.total_actions, 1);
+    assert_eq!(report.outcome, SessionOutcome::Executed { count: 1 });
+    assert_eq!(seq.calls, 1);
+}
+
+#[test]
+fn session_emits_thinking_working_and_idle_for_armed_and_dry_run_turns() {
+    let armed_response = TurnResponse {
+        steps: vec![click_step(
+            point(500, 500),
+            "Click button",
+            ProviderSafetyHint::Regular,
+        )],
+        annotations: vec![],
+        message: None,
+    };
+    let mut rig = FakeRig::new(ArmingMode::Armed, armed_response);
+    assert_eq!(rig.run("click"), Ok(SessionOutcome::Executed { count: 1 }));
+    assert_eq!(
+        rig.overlay.activities,
+        vec![
+            SessionActivity::Thinking,
+            SessionActivity::Working,
+            SessionActivity::Idle,
+        ]
+    );
+
+    rig.overlay.activities.clear();
+    rig.session.set_arming_mode(ArmingMode::DryRun);
+    assert_eq!(
+        rig.run("preview"),
+        Ok(SessionOutcome::Previewed { count: 1 })
+    );
+    assert_eq!(
+        rig.overlay.activities,
+        vec![SessionActivity::Thinking, SessionActivity::Idle]
+    );
+}
+
+fn assert_confirmation_and_denial_activities(rig: &mut FakeRig) {
+    assert!(matches!(
+        rig.run("send"),
+        Ok(SessionOutcome::AwaitingConfirmation { .. })
+    ));
+    assert_eq!(
+        rig.overlay.activities,
+        vec![
+            SessionActivity::Thinking,
+            SessionActivity::Working,
+            SessionActivity::AwaitingConfirmation,
+        ]
+    );
+
+    rig.overlay.activities.clear();
+    assert!(matches!(
+        rig.session
+            .confirm_pending(false, &mut rig.actuator, &mut rig.overlay),
+        Ok(SessionOutcome::Blocked { .. })
+    ));
+    assert_eq!(rig.overlay.activities, vec![SessionActivity::Idle]);
+}
+
+fn assert_takeover_and_resume_activities(rig: &mut FakeRig) {
+    rig.overlay.activities.clear();
+    assert_eq!(
+        rig.session
+            .trigger_takeover("kill switch", &mut rig.overlay),
+        Ok(())
+    );
+    assert_eq!(rig.overlay.activities, vec![SessionActivity::Paused]);
+
+    rig.overlay.activities.clear();
+    assert_eq!(rig.session.resume(&mut rig.overlay), Ok(()));
+    assert_eq!(rig.overlay.activities, vec![SessionActivity::Idle]);
+}
+
+#[test]
+fn session_emits_confirmation_paused_and_error_recovery_activities() {
+    let response = TurnResponse {
+        steps: vec![click_step(
+            point(300, 300),
+            "Send message",
+            ProviderSafetyHint::RequireConfirmation {
+                explanation: "Needs approval".into(),
+            },
+        )],
+        annotations: vec![],
+        message: None,
+    };
+    let mut rig = FakeRig::new(ArmingMode::Armed, response);
+    assert_confirmation_and_denial_activities(&mut rig);
+    assert_takeover_and_resume_activities(&mut rig);
+}
+
+#[test]
+fn session_resets_activity_to_idle_when_actuator_errors() {
+    let response = TurnResponse {
+        steps: vec![click_step(
+            point(400, 400),
+            "Fail click",
+            ProviderSafetyHint::Regular,
+        )],
+        annotations: vec![],
+        message: None,
+    };
+    let mut rig = FakeRig::new(ArmingMode::Armed, response);
+    let mut failing = FailingActuator;
+    let err = rig.session.run_instruction(
+        "fail click",
+        &mut rig.capture,
+        &mut rig.inference,
+        &mut failing,
+        &mut rig.overlay,
+    );
+    assert!(err.is_err());
+    assert_eq!(
+        rig.overlay.activities,
+        vec![
+            SessionActivity::Thinking,
+            SessionActivity::Working,
+            SessionActivity::Idle,
+        ]
+    );
+    assert_eq!(rig.session.state(), &SessionState::Idle);
 }
