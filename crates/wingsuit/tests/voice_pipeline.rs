@@ -16,7 +16,7 @@ use wingsuit::voice::{
 use wingsuit_core::{
     Annotation, ArmingMode, DesktopAction, Frame, InferenceBackend, InputActuator, MouseButton,
     OverlaySurface, PortError, ProposedStep, ProviderSafetyHint, SafetyGate, ScreenCapture,
-    Session, TurnRequest, TurnResponse, ViewportPoint, ViewportRect, VoiceInput,
+    Session, SessionActivity, TurnRequest, TurnResponse, ViewportPoint, ViewportRect, VoiceInput,
 };
 
 struct ScriptedAudioSource {
@@ -353,6 +353,7 @@ impl InputActuator for RecordingActuator {
 struct RecordingOverlay {
     rendered: Arc<Mutex<Vec<Vec<Annotation>>>>,
     clears: Arc<AtomicUsize>,
+    activities: Arc<Mutex<Vec<SessionActivity>>>,
 }
 
 impl OverlaySurface for RecordingOverlay {
@@ -365,6 +366,13 @@ impl OverlaySurface for RecordingOverlay {
 
     fn clear(&mut self) -> Result<(), PortError> {
         self.clears.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn set_activity(&mut self, activity: SessionActivity) -> Result<(), PortError> {
+        if let Ok(mut guard) = self.activities.lock() {
+            guard.push(activity);
+        }
         Ok(())
     }
 }
@@ -402,6 +410,7 @@ async fn daemon_voice_handles_listening_confirm_and_hands_free_stop() {
     let executed = Arc::new(Mutex::new(Vec::new()));
     let overlay_frames = Arc::new(Mutex::new(Vec::new()));
     let overlay_clears = Arc::new(AtomicUsize::new(0));
+    let overlay_activities = Arc::new(Mutex::new(Vec::new()));
     let capture_calls = Arc::new(AtomicUsize::new(0));
     let signal = SpeechSignal::new();
     let damage_epoch = Arc::new(AtomicU64::new(0));
@@ -426,6 +435,7 @@ async fn daemon_voice_handles_listening_confirm_and_hands_free_stop() {
         RecordingOverlay {
             rendered: Arc::clone(&overlay_frames),
             clears: Arc::clone(&overlay_clears),
+            activities: Arc::clone(&overlay_activities),
         },
         cancel_tx,
     )
@@ -479,13 +489,20 @@ async fn daemon_voice_handles_listening_confirm_and_hands_free_stop() {
     assert_eq!(executed.lock().map_or(0, |g| g.len()), 1);
     assert!(overlay_clears.load(Ordering::Acquire) >= 1);
 
-    let saw_listening = overlay_frames.lock().is_ok_and(|frames| {
-        frames
-            .iter()
-            .flatten()
-            .any(|ann| matches!(ann, Annotation::TextBanner { text } if text.contains("listening")))
-    });
-    assert!(saw_listening, "speech onset should show listening badge");
+    let activities = overlay_activities
+        .lock()
+        .expect("overlay activities lock")
+        .clone();
+    assert!(
+        activities.contains(&SessionActivity::Listening),
+        "speech onset should set Listening activity: {activities:?}"
+    );
+    assert!(
+        activities
+            .windows(2)
+            .any(|pair| pair == [SessionActivity::Listening, SessionActivity::Idle]),
+        "speech end should return activity from Listening to Idle: {activities:?}"
+    );
 
     let _ = shutdown_tx.send(());
     task.await.expect("join").expect("daemon clean shutdown");

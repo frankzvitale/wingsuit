@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::action::{Annotation, DesktopAction, ProposedStep};
+use crate::telemetry::SessionActivity;
 use crate::viewport::{ViewportPoint, ViewportRect};
 
 /// Error surfaced across an adapter seam.
@@ -179,6 +180,31 @@ pub trait OverlaySurface {
     ///
     /// Returns [`PortError`] if the Wayland surface cannot commit.
     fn clear(&mut self) -> Result<(), PortError>;
+
+    /// Updates the compact activity status badge shown on the overlay.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if the Wayland surface cannot commit.
+    fn set_activity(&mut self, _activity: SessionActivity) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    /// Replaces the displayed annotations and updates the compact activity status badge together.
+    ///
+    /// Implementations should override this when both updates can share a single surface redraw.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if the Wayland surface cannot commit.
+    fn render_with_activity(
+        &mut self,
+        annotations: &[Annotation],
+        activity: SessionActivity,
+    ) -> Result<(), PortError> {
+        self.set_activity(activity)?;
+        self.render(annotations)
+    }
 }
 
 /// Supplies transcribed user instructions from local microphone capture or push-to-talk.

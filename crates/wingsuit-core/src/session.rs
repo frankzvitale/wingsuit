@@ -63,6 +63,17 @@ pub struct MultiTurnReport {
     pub timings: TurnTimings,
 }
 
+/// Read-only progress snapshot passed to the continuation hook of [`Session::run_multi_turn_with_hooks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiTurnProgress<'a> {
+    /// Number of turns executed so far in this multi-turn run.
+    pub turns_executed: usize,
+    /// User instruction driving the multi-turn run.
+    pub instruction: &'a str,
+    /// Ephemeral local action history accumulated so far.
+    pub history: &'a [ActionHistoryEntry],
+}
+
 /// Typed lifecycle phase of a [`Session`] without carrying pending payload details.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionPhase {
@@ -225,9 +236,12 @@ impl Session {
         self.state = SessionState::PausedByTakeover {
             reason: reason.clone(),
         };
-        overlay.render(&[Annotation::TextBanner {
-            text: format!("Paused: {reason}"),
-        }])
+        overlay.render_with_activity(
+            &[Annotation::TextBanner {
+                text: format!("Paused: {reason}"),
+            }],
+            SessionActivity::Paused,
+        )
     }
 
     /// Checks a live cursor observation and triggers takeover if physical drift is detected.
@@ -335,17 +349,17 @@ impl Session {
         clippy::too_many_arguments,
         reason = "keeps pure core decoupled from clocks, async abort atomics, and verifiers"
     )]
-    pub fn run_multi_turn_with_hooks(
+    pub fn run_multi_turn_with_hooks<C: ScreenCapture>(
         &mut self,
         instruction: impl Into<String>,
         budget: MultiTurnBudget,
-        capture: &mut impl ScreenCapture,
+        capture: &mut C,
         inference: &mut impl InferenceBackend,
         actuator: &mut impl InputActuator,
         overlay: &mut impl OverlaySurface,
         mut check_takeover: impl FnMut() -> Option<String>,
         mut clock_ms: impl FnMut(u64) -> u64,
-        mut should_continue: impl FnMut(usize) -> Result<bool, PortError>,
+        mut should_continue: impl FnMut(&MultiTurnProgress<'_>, &mut C) -> Result<bool, PortError>,
     ) -> Result<MultiTurnReport, PortError> {
         if let SessionState::PausedByTakeover { reason } = &self.state {
             return Ok(MultiTurnReport {
@@ -383,18 +397,17 @@ impl Session {
             timings.turns_executed = turns;
             timings.used_local_fast_path = turn.used_local_fast_path;
 
-            let can_continue = turn_idx + 1 < max_turns
-                && !turn.used_local_fast_path
-                && !turn.has_question_prompt
-                && matches!(turn.outcome, SessionOutcome::Executed { count } if count > 0);
-            if !can_continue || !should_continue(turns)? {
-                return Ok(MultiTurnReport {
-                    outcome: turn.outcome,
-                    turns,
-                    total_actions,
-                    used_local_fast_path: turn.used_local_fast_path,
-                    timings,
-                });
+            if !can_continue_multi_turn(&turn, turn_idx, max_turns) {
+                return Ok(turn.into_report(turns, total_actions, timings));
+            }
+            let history = self.history.make_contiguous();
+            let progress = MultiTurnProgress {
+                turns_executed: turns,
+                instruction: &instruction,
+                history,
+            };
+            if !should_continue(&progress, capture)? {
+                return Ok(turn.into_report(turns, total_actions, timings));
             }
         }
 
@@ -448,6 +461,7 @@ impl Session {
         );
         if result.is_err() && matches!(self.state, SessionState::Active) {
             self.state = SessionState::Idle;
+            let _ = overlay.set_activity(SessionActivity::Idle);
         }
         result
     }
@@ -483,6 +497,7 @@ impl Session {
             ));
         }
 
+        overlay.set_activity(SessionActivity::Thinking)?;
         let (steps, mut annotations, used_local_fast_path) =
             self.plan_turn_or_local(instruction, frame, t_capture_end, inference)?;
         let t_infer_end = clock_ms(frame_ts);
@@ -577,9 +592,12 @@ impl Session {
 
         if !approved {
             self.push_history(&step, ActionExecutionStatus::Denied, false);
-            overlay.render(&[Annotation::TextBanner {
-                text: format!("Denied: {reason}"),
-            }])?;
+            overlay.render_with_activity(
+                &[Annotation::TextBanner {
+                    text: format!("Denied: {reason}"),
+                }],
+                SessionActivity::Idle,
+            )?;
             return Ok(SessionOutcome::Blocked { reason });
         }
 
@@ -616,6 +634,10 @@ impl Session {
     ) -> Result<SessionOutcome, PortError> {
         let mut count = 0usize;
 
+        if !steps.is_empty() && self.arming_mode.allows_actuation() {
+            overlay.set_activity(SessionActivity::Working)?;
+        }
+
         for step in steps {
             if let Some(reason) = check_takeover() {
                 self.trigger_takeover(reason.clone(), overlay)?;
@@ -627,13 +649,14 @@ impl Session {
                     annotations.push(Annotation::TextBanner {
                         text: format!("Blocked: {reason}"),
                     });
-                    overlay.render(annotations)?;
+                    overlay.render_with_activity(annotations, SessionActivity::Idle)?;
                     self.state = SessionState::Idle;
                     return Ok(SessionOutcome::Blocked { reason });
                 }
                 SafetyVerdict::RequireConfirmation { reason } => {
                     annotations.push(confirmation_prompt(&step, &reason));
-                    overlay.render(annotations)?;
+                    overlay
+                        .render_with_activity(annotations, SessionActivity::AwaitingConfirmation)?;
                     self.state = SessionState::AwaitingConfirmation {
                         step,
                         reason: reason.clone(),
@@ -653,14 +676,10 @@ impl Session {
             return Ok(SessionOutcome::PausedByTakeover { reason });
         }
 
-        overlay.render(annotations)?;
+        overlay.render_with_activity(annotations, SessionActivity::Idle)?;
         self.state = SessionState::Idle;
 
-        Ok(match self.arming_mode {
-            ArmingMode::DryRun => SessionOutcome::Previewed { count },
-            ArmingMode::Guide => SessionOutcome::Guided { count },
-            ArmingMode::Armed => SessionOutcome::Executed { count },
-        })
+        Ok(outcome_for_mode(self.arming_mode, count))
     }
 
     fn dispatch_allowed(
@@ -703,19 +722,28 @@ impl Session {
         match self.arming_mode {
             ArmingMode::DryRun => {
                 self.push_history(step, ActionExecutionStatus::Previewed, provider_requested);
-                overlay.render(&[preview_annotation(step, "[dry-run]")])?;
+                overlay.render_with_activity(
+                    &[preview_annotation(step, "[dry-run]")],
+                    SessionActivity::Idle,
+                )?;
                 Ok(SessionOutcome::Previewed { count: 1 })
             }
             ArmingMode::Guide => {
                 self.push_history(step, ActionExecutionStatus::Previewed, provider_requested);
-                overlay.render(&[preview_annotation(step, "[guide]")])?;
+                overlay.render_with_activity(
+                    &[preview_annotation(step, "[guide]")],
+                    SessionActivity::Idle,
+                )?;
                 Ok(SessionOutcome::Guided { count: 1 })
             }
             ArmingMode::Armed => {
                 if let Some(target) = action_anchor(&step.action) {
                     self.takeover.record_injection(target, now_ms);
                 }
-                actuator.execute(&step.action)?;
+                if let Err(err) = actuator.execute(&step.action) {
+                    let _ = overlay.set_activity(SessionActivity::Idle);
+                    return Err(err);
+                }
                 self.push_history(step, ActionExecutionStatus::Executed, provider_requested);
                 overlay.clear()?;
                 Ok(SessionOutcome::Executed { count: 1 })
@@ -781,6 +809,40 @@ impl SingleTurnResult {
             dispatch_ms: 0,
         }
     }
+
+    fn into_report(
+        self,
+        turns: usize,
+        total_actions: usize,
+        timings: TurnTimings,
+    ) -> MultiTurnReport {
+        MultiTurnReport {
+            outcome: self.outcome,
+            turns,
+            total_actions,
+            used_local_fast_path: self.used_local_fast_path,
+            timings,
+        }
+    }
+}
+
+const fn can_continue_multi_turn(
+    turn: &SingleTurnResult,
+    turn_idx: usize,
+    max_turns: usize,
+) -> bool {
+    turn_idx + 1 < max_turns
+        && !turn.used_local_fast_path
+        && !turn.has_question_prompt
+        && matches!(turn.outcome, SessionOutcome::Executed { count } if count > 0)
+}
+
+const fn outcome_for_mode(mode: ArmingMode, count: usize) -> SessionOutcome {
+    match mode {
+        ArmingMode::DryRun => SessionOutcome::Previewed { count },
+        ArmingMode::Guide => SessionOutcome::Guided { count },
+        ArmingMode::Armed => SessionOutcome::Executed { count },
+    }
 }
 
 const fn outcome_action_count(outcome: &SessionOutcome) -> usize {
@@ -804,5 +866,255 @@ fn preview_annotation(step: &ProposedStep, prefix: &str) -> Annotation {
         Annotation::TextBanner {
             text: format!("{prefix} {}", step.intent),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+    use crate::MouseButton;
+    use crate::ports::{Frame, TurnResponse};
+
+    struct TestCapture {
+        timestamp_ms: u64,
+    }
+
+    impl ScreenCapture for TestCapture {
+        fn next_frame(&mut self) -> Result<Frame, PortError> {
+            let ts = self.timestamp_ms;
+            self.timestamp_ms = self.timestamp_ms.saturating_add(10);
+            Ok(Frame {
+                width: 1280,
+                height: 720,
+                timestamp_ms: ts,
+                encoded_bytes: vec![0xFF, 0xD8, 0xFF],
+                mime_type: "image/jpeg".into(),
+                cursor: None,
+                damage: vec![],
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct TestActuator {
+        fail: bool,
+        executed: usize,
+    }
+
+    impl InputActuator for TestActuator {
+        fn execute(&mut self, _action: &DesktopAction) -> Result<(), PortError> {
+            if self.fail {
+                return Err(PortError::new("test", "actuation error"));
+            }
+            self.executed += 1;
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct TestOverlay {
+        activities: Vec<SessionActivity>,
+        clears: usize,
+    }
+
+    impl OverlaySurface for TestOverlay {
+        fn render(&mut self, _annotations: &[Annotation]) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        fn clear(&mut self) -> Result<(), PortError> {
+            self.clears += 1;
+            self.activities.push(SessionActivity::Idle);
+            Ok(())
+        }
+
+        fn set_activity(&mut self, activity: SessionActivity) -> Result<(), PortError> {
+            self.activities.push(activity);
+            Ok(())
+        }
+    }
+
+    struct TestInference {
+        turns: VecDeque<Result<TurnResponse, PortError>>,
+    }
+
+    impl InferenceBackend for TestInference {
+        fn plan_turn(&mut self, _request: &TurnRequest) -> Result<TurnResponse, PortError> {
+            self.turns
+                .pop_front()
+                .unwrap_or_else(|| Ok(TurnResponse::default()))
+        }
+    }
+
+    fn click(intent: &str, safety: ProviderSafetyHint) -> ProposedStep {
+        ProposedStep {
+            call_id: None,
+            tool_name: Some("click_at".into()),
+            action: DesktopAction::Click {
+                at: ViewportPoint::CENTER,
+                button: MouseButton::Left,
+            },
+            intent: intent.into(),
+            provider_safety: safety,
+        }
+    }
+
+    #[test]
+    fn multi_turn_hook_receives_progress_and_capture_and_stops_on_false() {
+        let mut session = Session::new(ArmingMode::Armed, SafetyGate::standard());
+        let mut capture = TestCapture { timestamp_ms: 100 };
+        let mut actuator = TestActuator::default();
+        let mut overlay = TestOverlay::default();
+        let mut inference = TestInference {
+            turns: VecDeque::from([
+                Ok(TurnResponse {
+                    steps: vec![click("step 1", ProviderSafetyHint::Regular)],
+                    annotations: vec![],
+                    message: None,
+                }),
+                Ok(TurnResponse {
+                    steps: vec![click("step 2", ProviderSafetyHint::Regular)],
+                    annotations: vec![],
+                    message: None,
+                }),
+            ]),
+        };
+
+        let report = session
+            .run_multi_turn_with_hooks(
+                "goal",
+                MultiTurnBudget::new(4),
+                &mut capture,
+                &mut inference,
+                &mut actuator,
+                &mut overlay,
+                || None,
+                |ts| ts,
+                |progress, cap| {
+                    assert_eq!(progress.turns_executed, 1);
+                    assert_eq!(progress.instruction, "goal");
+                    assert_eq!(progress.history.len(), 1);
+                    assert_eq!(progress.history[0].intent, "step 1");
+                    let frame = cap.next_frame()?;
+                    assert_eq!(frame.timestamp_ms, 110);
+                    Ok(false)
+                },
+            )
+            .expect("multi-turn stops cleanly");
+
+        assert_eq!(report.turns, 1);
+        assert_eq!(report.total_actions, 1);
+        assert_eq!(report.outcome, SessionOutcome::Executed { count: 1 });
+        assert_eq!(actuator.executed, 1);
+        assert_eq!(capture.timestamp_ms, 120);
+    }
+
+    #[test]
+    fn session_activity_resets_to_idle_on_thinking_and_working_errors() {
+        let mut session = Session::new(ArmingMode::Armed, SafetyGate::standard());
+        let mut capture = TestCapture { timestamp_ms: 10 };
+        let mut actuator = TestActuator {
+            fail: true,
+            executed: 0,
+        };
+        let mut overlay = TestOverlay::default();
+        let mut inference = TestInference {
+            turns: VecDeque::from([
+                Err(PortError::new("inference", "network down")),
+                Ok(TurnResponse {
+                    steps: vec![click("will fail", ProviderSafetyHint::Regular)],
+                    annotations: vec![],
+                    message: None,
+                }),
+            ]),
+        };
+
+        assert!(
+            session
+                .run_instruction(
+                    "infer fail",
+                    &mut capture,
+                    &mut inference,
+                    &mut actuator,
+                    &mut overlay
+                )
+                .is_err()
+        );
+        assert_eq!(
+            overlay.activities,
+            vec![SessionActivity::Thinking, SessionActivity::Idle]
+        );
+        assert_eq!(session.state(), &SessionState::Idle);
+
+        overlay.activities.clear();
+        assert!(
+            session
+                .run_instruction(
+                    "actuate fail",
+                    &mut capture,
+                    &mut inference,
+                    &mut actuator,
+                    &mut overlay
+                )
+                .is_err()
+        );
+        assert_eq!(
+            overlay.activities,
+            vec![
+                SessionActivity::Thinking,
+                SessionActivity::Working,
+                SessionActivity::Idle,
+            ]
+        );
+    }
+
+    #[test]
+    fn session_activity_tracks_confirmation_and_takeover() {
+        let mut session = Session::new(ArmingMode::Armed, SafetyGate::standard());
+        let mut capture = TestCapture { timestamp_ms: 10 };
+        let mut actuator = TestActuator::default();
+        let mut overlay = TestOverlay::default();
+        let mut inference = TestInference {
+            turns: VecDeque::from([Ok(TurnResponse {
+                steps: vec![click(
+                    "needs confirm",
+                    ProviderSafetyHint::RequireConfirmation {
+                        explanation: "risky".into(),
+                    },
+                )],
+                annotations: vec![],
+                message: None,
+            })]),
+        };
+
+        let outcome = session
+            .run_instruction(
+                "confirm me",
+                &mut capture,
+                &mut inference,
+                &mut actuator,
+                &mut overlay,
+            )
+            .expect("awaiting confirmation");
+        assert!(matches!(
+            outcome,
+            SessionOutcome::AwaitingConfirmation { .. }
+        ));
+        assert_eq!(
+            overlay.activities,
+            vec![
+                SessionActivity::Thinking,
+                SessionActivity::Working,
+                SessionActivity::AwaitingConfirmation,
+            ]
+        );
+
+        overlay.activities.clear();
+        session
+            .trigger_takeover("abort", &mut overlay)
+            .expect("takeover");
+        assert_eq!(overlay.activities, vec![SessionActivity::Paused]);
     }
 }

@@ -564,7 +564,7 @@ fn run_multi_turn_op(
         overlay,
         || hook.clone(),
         |ts| ts,
-        |_| Ok(true),
+        |_, _| Ok(true),
     )?;
     Ok(report.outcome)
 }

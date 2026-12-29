@@ -24,15 +24,17 @@ use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_output, wl_shm, wl_surface},
 };
-use wingsuit_core::{Annotation, OverlaySurface, PortError};
+use wingsuit_core::{Annotation, OverlaySurface, PortError, SessionActivity};
 
-use crate::desktop::overlay_renderer::{ShmPixelFormat, render_annotations};
+use crate::desktop::overlay_renderer::{OverlayRenderOptions, ShmPixelFormat, render_overlay};
 
 /// Layer-shell namespace matched by Niri's `block-out-from "screencast" kind="hide"` rule.
 pub const OVERLAY_NAMESPACE: &str = "wingsuit-overlay";
 
 const FALLBACK_WIDTH: u32 = 1920;
 const FALLBACK_HEIGHT: u32 = 1080;
+const MIN_SCALE_FACTOR: u32 = 1;
+const MAX_SCALE_FACTOR: u32 = 8;
 
 /// Click-through desktop overlay backed by `wlr-layer-shell` or a graceful no-op fallback.
 #[derive(Debug)]
@@ -67,6 +69,9 @@ struct LayerState {
     pool: SlotPool,
     width: u32,
     height: u32,
+    scale_factor: u32,
+    activity: SessionActivity,
+    last_annotations: Vec<Annotation>,
     configured: bool,
     pixel_format: ShmPixelFormat,
 }
@@ -115,14 +120,37 @@ impl OverlaySurface for WaylandOverlay {
     #[instrument(skip_all, fields(annotation_count = annotations.len()))]
     fn render(&mut self, annotations: &[Annotation]) -> Result<(), PortError> {
         match &mut self.inner {
-            OverlayBackend::Active(active) => active.draw(annotations),
+            OverlayBackend::Active(active) => active.render(annotations),
             OverlayBackend::Noop => Ok(()),
         }
     }
 
     #[instrument(skip_all)]
     fn clear(&mut self) -> Result<(), PortError> {
-        self.render(&[])
+        match &mut self.inner {
+            OverlayBackend::Active(active) => active.clear(),
+            OverlayBackend::Noop => Ok(()),
+        }
+    }
+
+    #[instrument(skip_all, fields(activity = ?activity))]
+    fn set_activity(&mut self, activity: SessionActivity) -> Result<(), PortError> {
+        match &mut self.inner {
+            OverlayBackend::Active(active) => active.set_activity(activity),
+            OverlayBackend::Noop => Ok(()),
+        }
+    }
+
+    #[instrument(skip_all, fields(annotation_count = annotations.len(), activity = ?activity))]
+    fn render_with_activity(
+        &mut self,
+        annotations: &[Annotation],
+        activity: SessionActivity,
+    ) -> Result<(), PortError> {
+        match &mut self.inner {
+            OverlayBackend::Active(active) => active.render_with_activity(annotations, activity),
+            OverlayBackend::Noop => Ok(()),
+        }
     }
 }
 
@@ -155,6 +183,9 @@ impl ActiveLayerOverlay {
             pool,
             width: FALLBACK_WIDTH,
             height: FALLBACK_HEIGHT,
+            scale_factor: MIN_SCALE_FACTOR,
+            activity: SessionActivity::Idle,
+            last_annotations: Vec::new(),
             configured: false,
             pixel_format: ShmPixelFormat::Argb8888,
         };
@@ -169,6 +200,11 @@ impl ActiveLayerOverlay {
         }
 
         let matched_output = find_named_output(&state.output_state, target_output);
+        if let Some(output) = matched_output.as_ref()
+            && let Some(info) = state.output_state.info(output)
+        {
+            state.scale_factor = clamp_scale_factor(info.scale_factor);
+        }
         if let Some(target) = target_output {
             if matched_output.is_some() {
                 debug!(target, "pinned wlr-layer-shell overlay to wl_output");
@@ -209,7 +245,36 @@ impl ActiveLayerOverlay {
         Ok(Self { event_queue, state })
     }
 
-    fn draw(&mut self, annotations: &[Annotation]) -> Result<(), PortError> {
+    fn render(&mut self, annotations: &[Annotation]) -> Result<(), PortError> {
+        self.state.last_annotations = annotations.to_vec();
+        self.draw()
+    }
+
+    fn clear(&mut self) -> Result<(), PortError> {
+        self.state.last_annotations.clear();
+        self.state.activity = SessionActivity::Idle;
+        self.draw()
+    }
+
+    fn set_activity(&mut self, activity: SessionActivity) -> Result<(), PortError> {
+        if self.state.activity == activity {
+            return Ok(());
+        }
+        self.state.activity = activity;
+        self.draw()
+    }
+
+    fn render_with_activity(
+        &mut self,
+        annotations: &[Annotation],
+        activity: SessionActivity,
+    ) -> Result<(), PortError> {
+        self.state.activity = activity;
+        self.state.last_annotations = annotations.to_vec();
+        self.draw()
+    }
+
+    fn draw(&mut self) -> Result<(), PortError> {
         if !self.state.configured {
             self.event_queue.roundtrip(&mut self.state).map_err(|err| {
                 PortError::new("overlay", format!("configure wait failed: {err}"))
@@ -219,48 +284,107 @@ impl ActiveLayerOverlay {
             return Ok(());
         }
 
-        let width = self.state.width.max(1);
-        let height = self.state.height.max(1);
-        let stride = i32::try_from(width.saturating_mul(4))
-            .map_err(|_| PortError::new("overlay", "surface stride overflow"))?;
-        let wl_format = match self.state.pixel_format {
-            ShmPixelFormat::Abgr8888 => wl_shm::Format::Abgr8888,
-            ShmPixelFormat::Argb8888 => wl_shm::Format::Argb8888,
-        };
-
-        let (buffer, canvas) = self
-            .state
-            .pool
-            .create_buffer(
-                i32::try_from(width).unwrap_or(1),
-                i32::try_from(height).unwrap_or(1),
-                stride,
-                wl_format,
-            )
-            .map_err(|err| PortError::new("overlay", format!("create_buffer failed: {err}")))?;
-
-        render_annotations(canvas, width, height, annotations, self.state.pixel_format)?;
-
-        let Some(layer) = self.state.layer.as_ref() else {
-            return Ok(());
-        };
-        let wl_surface = layer.wl_surface();
-        buffer
-            .attach_to(wl_surface)
-            .map_err(|err| PortError::new("overlay", format!("buffer attach failed: {err}")))?;
-        wl_surface.damage_buffer(
-            0,
-            0,
-            i32::try_from(width).unwrap_or(1),
-            i32::try_from(height).unwrap_or(1),
-        );
-        layer.commit();
+        let _ = self.event_queue.dispatch_pending(&mut self.state);
+        self.state.draw_cached()?;
 
         self.event_queue
             .flush()
             .map_err(|err| PortError::new("overlay", format!("overlay flush failed: {err}")))?;
         Ok(())
     }
+}
+
+impl LayerState {
+    fn draw_cached(&mut self) -> Result<(), PortError> {
+        if !self.configured {
+            return Ok(());
+        }
+
+        let dims = compute_physical_dimensions(self.width, self.height, self.scale_factor)?;
+        let wl_format = match self.pixel_format {
+            ShmPixelFormat::Abgr8888 => wl_shm::Format::Abgr8888,
+            ShmPixelFormat::Argb8888 => wl_shm::Format::Argb8888,
+        };
+
+        let (buffer, canvas) = self
+            .pool
+            .create_buffer(dims.width_i32, dims.height_i32, dims.stride_i32, wl_format)
+            .map_err(|err| PortError::new("overlay", format!("create_buffer failed: {err}")))?;
+
+        render_overlay(
+            canvas,
+            dims.width,
+            dims.height,
+            &self.last_annotations,
+            OverlayRenderOptions {
+                scale_factor: dims.scale_factor,
+                activity: self.activity,
+            },
+            self.pixel_format,
+        )?;
+
+        let Some(layer) = self.layer.as_ref() else {
+            return Ok(());
+        };
+        let wl_surface = layer.wl_surface();
+        wl_surface.set_buffer_scale(i32::try_from(dims.scale_factor).unwrap_or(1));
+        buffer
+            .attach_to(wl_surface)
+            .map_err(|err| PortError::new("overlay", format!("buffer attach failed: {err}")))?;
+        wl_surface.damage_buffer(0, 0, dims.width_i32, dims.height_i32);
+        layer.commit();
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PhysicalSurfaceDims {
+    width: u32,
+    height: u32,
+    width_i32: i32,
+    height_i32: i32,
+    stride_i32: i32,
+    scale_factor: u32,
+}
+
+fn clamp_scale_factor(factor: i32) -> u32 {
+    u32::try_from(factor)
+        .unwrap_or(MIN_SCALE_FACTOR)
+        .clamp(MIN_SCALE_FACTOR, MAX_SCALE_FACTOR)
+}
+
+fn compute_physical_dimensions(
+    logical_width: u32,
+    logical_height: u32,
+    scale_factor: u32,
+) -> Result<PhysicalSurfaceDims, PortError> {
+    let clamped_scale = scale_factor.clamp(MIN_SCALE_FACTOR, MAX_SCALE_FACTOR);
+    let logical_w = logical_width.max(1);
+    let logical_h = logical_height.max(1);
+    let width = logical_w
+        .checked_mul(clamped_scale)
+        .ok_or_else(|| PortError::new("overlay", "surface width overflow"))?;
+    let height = logical_h
+        .checked_mul(clamped_scale)
+        .ok_or_else(|| PortError::new("overlay", "surface height overflow"))?;
+    let row_bytes = width
+        .checked_mul(4)
+        .ok_or_else(|| PortError::new("overlay", "surface stride overflow"))?;
+    let width_i32 =
+        i32::try_from(width).map_err(|_| PortError::new("overlay", "surface width exceeds i32"))?;
+    let height_i32 = i32::try_from(height)
+        .map_err(|_| PortError::new("overlay", "surface height exceeds i32"))?;
+    let stride_i32 = i32::try_from(row_bytes)
+        .map_err(|_| PortError::new("overlay", "surface stride exceeds i32"))?;
+
+    Ok(PhysicalSurfaceDims {
+        width,
+        height,
+        width_i32,
+        height_i32,
+        stride_i32,
+        scale_factor: clamped_scale,
+    })
 }
 
 fn find_named_output(
@@ -279,11 +403,30 @@ fn find_named_output(
 impl CompositorHandler for LayerState {
     fn scale_factor_changed(
         &mut self,
-        _conn: &Connection,
+        conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _new_factor: i32,
+        surface: &wl_surface::WlSurface,
+        new_factor: i32,
     ) {
+        let is_own_surface = self
+            .layer
+            .as_ref()
+            .is_some_and(|layer| layer.wl_surface() == surface);
+        if !is_own_surface {
+            return;
+        }
+        let next_scale = clamp_scale_factor(new_factor);
+        if self.scale_factor == next_scale {
+            return;
+        }
+        self.scale_factor = next_scale;
+        if self.configured {
+            if let Err(err) = self.draw_cached() {
+                warn!(reason = %err, "failed to redraw overlay after scale_factor_changed");
+            } else {
+                let _ = conn.flush();
+            }
+        }
     }
 
     fn transform_changed(
@@ -390,4 +533,73 @@ impl ProvidesRegistryState for LayerState {
         &mut self.registry_state
     }
     registry_handlers![OutputState];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_scale_factor_handles_normal_zero_negative_and_oversized_inputs() {
+        assert_eq!(clamp_scale_factor(1), 1);
+        assert_eq!(clamp_scale_factor(2), 2);
+        assert_eq!(clamp_scale_factor(0), 1);
+        assert_eq!(clamp_scale_factor(-1), 1);
+        assert_eq!(clamp_scale_factor(12), 8);
+        assert_eq!(clamp_scale_factor(i32::MIN), 1);
+        assert_eq!(clamp_scale_factor(i32::MAX), 8);
+    }
+
+    #[test]
+    fn compute_physical_dimensions_scales_for_clamped_factors() {
+        for (raw_scale, expected_scale) in [(1, 1), (2, 2), (0, 1), (-1, 1), (12, 8)] {
+            let scale = clamp_scale_factor(raw_scale);
+            let dims = compute_physical_dimensions(1920, 1080, scale).expect("valid dimensions");
+            assert_eq!(dims.scale_factor, expected_scale);
+            assert_eq!(dims.width, 1920 * expected_scale);
+            assert_eq!(dims.height, 1080 * expected_scale);
+            assert_eq!(dims.width_i32, i32::try_from(dims.width).expect("i32 w"));
+            assert_eq!(dims.height_i32, i32::try_from(dims.height).expect("i32 h"));
+            assert_eq!(
+                dims.stride_i32,
+                i32::try_from(dims.width * 4).expect("i32 stride")
+            );
+        }
+    }
+
+    #[test]
+    fn compute_physical_dimensions_clamps_zero_logical_size() {
+        let min_dims = compute_physical_dimensions(0, 0, 2).expect("clamped logical size");
+        assert_eq!(
+            min_dims,
+            PhysicalSurfaceDims {
+                width: 2,
+                height: 2,
+                width_i32: 2,
+                height_i32: 2,
+                stride_i32: 8,
+                scale_factor: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn compute_physical_dimensions_rejects_overflow() {
+        assert!(compute_physical_dimensions(u32::MAX, 1080, 2).is_err());
+        assert!(compute_physical_dimensions(u32::try_from(i32::MAX).expect("max"), 10, 1).is_err());
+    }
+
+    #[test]
+    fn noop_overlay_accepts_render_set_activity_and_clear() {
+        let mut overlay = WaylandOverlay::noop();
+        assert!(!overlay.is_active());
+        assert!(overlay.set_activity(SessionActivity::Thinking).is_ok());
+        assert!(overlay.render(&[]).is_ok());
+        assert!(
+            overlay
+                .render_with_activity(&[], SessionActivity::Idle)
+                .is_ok()
+        );
+        assert!(overlay.clear().is_ok());
+    }
 }
