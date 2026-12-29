@@ -120,6 +120,8 @@
         };
     in
     {
+      homeManagerModules.default = import ./nix/home-manager.nix self;
+
       packages = forAllSystems (
         system:
         let
@@ -156,6 +158,87 @@
             pname = "wingsuit-workspace";
             inherit (cpu) cargoArtifacts;
           };
+          hmMockModule = {
+            options = {
+              home.packages = lib.mkOption {
+                type = lib.types.listOf lib.types.package;
+                default = [ ];
+              };
+              systemd.user.services = lib.mkOption {
+                type = lib.types.attrsOf (
+                  lib.types.submodule {
+                    options = {
+                      Unit = lib.mkOption {
+                        type = lib.types.attrsOf lib.types.anything;
+                        default = { };
+                      };
+                      Service = lib.mkOption {
+                        type = lib.types.attrsOf lib.types.anything;
+                        default = { };
+                      };
+                      Install = lib.mkOption {
+                        type = lib.types.attrsOf lib.types.anything;
+                        default = { };
+                      };
+                    };
+                  }
+                );
+                default = { };
+              };
+              xdg.configFile = lib.mkOption {
+                type = lib.types.attrsOf (
+                  lib.types.submodule {
+                    options.text = lib.mkOption {
+                      type = lib.types.nullOr lib.types.str;
+                      default = null;
+                    };
+                  }
+                );
+                default = { };
+              };
+            };
+            config._module.args = {
+              inherit pkgs;
+            };
+          };
+          evalHm =
+            extraConfig:
+            lib.evalModules {
+              modules = [
+                hmMockModule
+                self.homeManagerModules.default
+                extraConfig
+              ];
+            };
+          mockWingsuitPkg = pkgs.writeShellScriptBin "wingsuit" "";
+          hmMinimal = evalHm {
+            services.wingsuit.enable = true;
+          };
+          hmFull = evalHm {
+            services.wingsuit = {
+              enable = true;
+              package = mockWingsuitPkg;
+              mode = "armed";
+              provider = "openai-compat";
+              model = "qwen3-vl:2b-instruct";
+              baseUrl = "http://127.0.0.1:11434/v1";
+              output = "DP-1";
+              takeoverProfile = "assistive";
+              decisionMonitor = true;
+              voice = {
+                enable = true;
+                modelDir = "/var/lib/wingsuit/models";
+              };
+              geminiApiKeyFile = "/run/secrets/gemini-api-key";
+              extraArgs = [ "--no-overlay" ];
+              niri.enable = true;
+              hyprland.enable = true;
+            };
+          };
+          hmMinimalService = hmMinimal.config.systemd.user.services.wingsuit;
+          hmFullService = hmFull.config.systemd.user.services.wingsuit;
+          hmNiriText = hmFull.config.xdg.configFile."wingsuit/niri.kdl".text;
+          hmHyprlandText = hmFull.config.xdg.configFile."wingsuit/hyprland.conf".text;
         in
         {
           wingsuit = cpu.package;
@@ -189,6 +272,42 @@
               ;
             cargoDenyExtraArgs = "--locked";
           };
+          wingsuit-hm-module =
+            assert hmMinimal.config.services.wingsuit.package == self.packages.${system}.default;
+            assert !(hmMinimalService.Service ? Environment);
+            assert hmMinimalService.Unit.ConditionEnvironment == "WAYLAND_DISPLAY";
+            assert hmMinimalService.Unit.PartOf == [ "graphical-session.target" ];
+            assert hmMinimalService.Unit.After == [ "graphical-session.target" ];
+            assert hmMinimalService.Install.WantedBy == [ "graphical-session.target" ];
+            assert lib.hasInfix "run --dry-run --provider gemini --takeover-profile standard"
+              hmMinimalService.Service.ExecStart;
+            assert !(hmMinimal.config.xdg.configFile ? "wingsuit/niri.kdl");
+            assert !(hmMinimal.config.xdg.configFile ? "wingsuit/hyprland.conf");
+            assert hmFull.config.home.packages == [ mockWingsuitPkg ];
+            assert hmFullService.Service.Restart == "on-failure";
+            assert
+              hmFullService.Service.Environment == [
+                "GEMINI_API_KEY_FILE=/run/secrets/gemini-api-key"
+              ];
+            assert lib.hasInfix
+              "run --armed --provider openai-compat --takeover-profile assistive --model qwen3-vl:2b-instruct --base-url http://127.0.0.1:11434/v1 --output DP-1 --decision-monitor --voice --asr-model-dir /var/lib/wingsuit/models --no-overlay"
+              hmFullService.Service.ExecStart;
+            assert lib.hasInfix "block-out-from \"screencast\" kind=\"hide\"" hmNiriText;
+            assert lib.hasInfix "Super+Escape" hmNiriText;
+            assert lib.hasInfix "wingsuit-overlay" hmHyprlandText;
+            assert lib.hasInfix "wingsuit abort" hmHyprlandText;
+            pkgs.runCommand "wingsuit-hm-module"
+              {
+                execStart = hmFullService.Service.ExecStart;
+                niriConfig = hmNiriText;
+                hyprlandConfig = hmHyprlandText;
+              }
+              ''
+                mkdir -p "$out"
+                printf '%s\n' "$execStart" > "$out/exec-start"
+                printf '%s\n' "$niriConfig" > "$out/niri.kdl"
+                printf '%s\n' "$hyprlandConfig" > "$out/hyprland.conf"
+              '';
         }
       );
 
