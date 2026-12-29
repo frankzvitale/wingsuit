@@ -19,7 +19,10 @@ use crate::cuda_compiled;
 use crate::daemon::{ControlRequest, send_control_request};
 use crate::desktop::OVERLAY_NAMESPACE;
 use crate::inference::{SecretKey, SecretPresence};
-use crate::voice::{OrtRuntimeStatus, probe_onnx_runtime};
+use crate::voice::{OrtRuntimeStatus, VoiceModelInventory, probe_onnx_runtime, resolve_model_dir};
+
+const VOICE_MODELS_FETCH_HINT: &str =
+    "Run `wingsuit models fetch` to download Silero VAD v5 + Parakeet TDT v3 ONNX models.";
 
 const NIRI_OVERLAY_RULE_SNIPPET: &str = r#"layer-rule { match namespace="^wingsuit-overlay$"; block-out-from "screencast" kind="hide"; }"#;
 
@@ -166,6 +169,18 @@ pub enum NiriRuleProbe {
     ConfigNotFound(PathBuf),
 }
 
+/// Read-only probe outcome for local ONNX voice models (`Silero VAD` + `Parakeet TDT`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceModelsProbe {
+    /// Required Parakeet TDT files are present and non-empty in `dir`.
+    Ready { dir: PathBuf, has_silero_vad: bool },
+    /// Resolved directory (if any) is missing one or more local model files.
+    Missing {
+        dir: Option<PathBuf>,
+        missing: Vec<&'static str>,
+    },
+}
+
 /// Collected environment observations evaluated purely by [`evaluate_report`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoctorSnapshot {
@@ -179,6 +194,7 @@ pub struct DoctorSnapshot {
     pub niri_rule: NiriRuleProbe,
     pub gemini_credential: SecretPresence,
     pub ort_runtime: OrtRuntimeStatus,
+    pub voice_models: VoiceModelsProbe,
 }
 
 /// Purely evaluates a [`DoctorSnapshot`] into a structured [`DoctorReport`].
@@ -194,6 +210,7 @@ pub fn evaluate_report(snapshot: &DoctorSnapshot) -> DoctorReport {
         check_runtime_socket(snapshot),
         check_gemini_credential(&snapshot.gemini_credential),
         check_onnx_runtime(&snapshot.ort_runtime),
+        check_voice_models(&snapshot.voice_models),
     ];
     if let Some(niri_check) = check_niri_rule(&snapshot.niri_rule) {
         checks.push(niri_check);
@@ -219,6 +236,7 @@ async fn collect_live_snapshot(socket_path: &Path) -> DoctorSnapshot {
     let niri_rule = probe_niri_rule(is_niri_session(desktop_label.as_deref()));
     let gemini_credential = SecretKey::probe_env_or_file("GEMINI_API_KEY", "GEMINI_API_KEY_FILE");
     let ort_runtime = probe_onnx_runtime();
+    let voice_models = probe_voice_models();
 
     DoctorSnapshot {
         cuda_compiled: cuda_compiled(),
@@ -231,6 +249,97 @@ async fn collect_live_snapshot(socket_path: &Path) -> DoctorSnapshot {
         niri_rule,
         gemini_credential,
         ort_runtime,
+        voice_models,
+    }
+}
+
+fn check_voice_models(probe: &VoiceModelsProbe) -> DoctorCheck {
+    match probe {
+        VoiceModelsProbe::Ready {
+            dir,
+            has_silero_vad: true,
+        } => DoctorCheck {
+            name: "voice-models",
+            status: CheckStatus::Ok,
+            detail: format!("Silero VAD v5 + Parakeet TDT v3 ready ({})", dir.display()),
+            hint: None,
+        },
+        VoiceModelsProbe::Ready {
+            dir,
+            has_silero_vad: false,
+        } => DoctorCheck {
+            name: "voice-models",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "Parakeet TDT v3 ready in {}, but silero_vad.onnx missing (using RMS VAD fallback)",
+                dir.display()
+            ),
+            hint: Some(VOICE_MODELS_FETCH_HINT.into()),
+        },
+        VoiceModelsProbe::Missing {
+            dir: Some(dir),
+            missing,
+        } => DoctorCheck {
+            name: "voice-models",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "missing local voice model(s) [{}] in {} (fine for text mode; needed for `--voice`)",
+                missing.join(", "),
+                dir.display()
+            ),
+            hint: Some(VOICE_MODELS_FETCH_HINT.into()),
+        },
+        VoiceModelsProbe::Missing { dir: None, missing } => DoctorCheck {
+            name: "voice-models",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "unable to resolve voice model directory; missing [{}] (fine for text mode; needed for `--voice`)",
+                missing.join(", ")
+            ),
+            hint: Some(VOICE_MODELS_FETCH_HINT.into()),
+        },
+    }
+}
+
+fn probe_voice_models() -> VoiceModelsProbe {
+    probe_voice_models_for_dir(resolve_model_dir(None))
+}
+
+fn probe_voice_models_for_dir(dir: Option<PathBuf>) -> VoiceModelsProbe {
+    let Some(dir) = dir else {
+        return VoiceModelsProbe::Missing {
+            dir: None,
+            missing: vec![
+                "encoder-model.onnx",
+                "decoder_joint-model.onnx",
+                "vocab.txt",
+                "silero_vad.onnx",
+            ],
+        };
+    };
+    let inv = VoiceModelInventory::from_dir(&dir);
+    let mut missing = Vec::new();
+    if inv.encoder.is_none() {
+        missing.push("encoder-model.onnx");
+    }
+    if inv.decoder_joint.is_none() {
+        missing.push("decoder_joint-model.onnx");
+    }
+    if inv.vocab.is_none() {
+        missing.push("vocab.txt");
+    }
+    if missing.is_empty() {
+        return VoiceModelsProbe::Ready {
+            dir,
+            has_silero_vad: inv.silero_vad.is_some(),
+        };
+    }
+    if inv.silero_vad.is_none() {
+        missing.push("silero_vad.onnx");
+    }
+    VoiceModelsProbe::Missing {
+        dir: Some(dir),
+        missing,
     }
 }
 
@@ -857,6 +966,10 @@ mod tests {
             ort_runtime: OrtRuntimeStatus::Configured(PathBuf::from(
                 "/nix/store/onnxruntime/lib/libonnxruntime.so",
             )),
+            voice_models: VoiceModelsProbe::Ready {
+                dir: PathBuf::from("/home/user/.local/share/wingsuit/models"),
+                has_silero_vad: true,
+            },
         }
     }
 
@@ -1052,5 +1165,120 @@ mod tests {
         let niri_rd = find_check(&evaluate_report(&niri_snap), "remote-desktop");
         assert_eq!(niri_rd.status, CheckStatus::Ok);
         assert!(niri_rd.detail.contains("not required"));
+    }
+
+    fn assert_voice_models_warn(
+        probe: VoiceModelsProbe,
+        expected_detail: &str,
+        expected_extra_detail: Option<&str>,
+    ) {
+        let mut snap = healthy_niri_snapshot();
+        snap.voice_models = probe;
+        let report = evaluate_report(&snap);
+        assert!(!report.has_failures());
+        let check = find_check(&report, "voice-models");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains(expected_detail));
+        if let Some(extra) = expected_extra_detail {
+            assert!(check.detail.contains(extra));
+        }
+        assert_eq!(check.hint.as_deref(), Some(VOICE_MODELS_FETCH_HINT));
+    }
+
+    #[test]
+    fn voice_models_reports_ok_when_complete_and_warns_when_partial_or_missing() {
+        let ok_report = evaluate_report(&healthy_niri_snapshot());
+        let ok_check = find_check(&ok_report, "voice-models");
+        assert_eq!(ok_check.status, CheckStatus::Ok);
+        assert!(ok_check.hint.is_none());
+
+        assert_voice_models_warn(
+            VoiceModelsProbe::Ready {
+                dir: PathBuf::from("/models"),
+                has_silero_vad: false,
+            },
+            "RMS VAD fallback",
+            None,
+        );
+
+        assert_voice_models_warn(
+            VoiceModelsProbe::Missing {
+                dir: Some(PathBuf::from("/home/user/.local/share/wingsuit/models")),
+                missing: vec!["encoder-model.onnx", "silero_vad.onnx"],
+            },
+            "encoder-model.onnx",
+            Some("/home/user/.local/share/wingsuit/models"),
+        );
+
+        assert_voice_models_warn(
+            VoiceModelsProbe::Missing {
+                dir: None,
+                missing: vec![
+                    "encoder-model.onnx",
+                    "decoder_joint-model.onnx",
+                    "vocab.txt",
+                    "silero_vad.onnx",
+                ],
+            },
+            "unable to resolve voice model directory",
+            None,
+        );
+    }
+
+    #[test]
+    fn probe_voice_models_for_dir_detects_missing_partial_and_complete_files() {
+        let missing_none = probe_voice_models_for_dir(None);
+        assert!(matches!(
+            missing_none,
+            VoiceModelsProbe::Missing { dir: None, .. }
+        ));
+
+        let temp_dir = env::temp_dir().join(format!(
+            "wingsuit-doctor-voice-models-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        let write_non_empty = |name: &str| {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test fixture creates synthetic model file in temp dir"
+            )]
+            fs::write(temp_dir.join(name), b"model").expect("write model fixture");
+        };
+
+        let missing_all = probe_voice_models_for_dir(Some(temp_dir.clone()));
+        assert!(matches!(
+            missing_all,
+            VoiceModelsProbe::Missing {
+                dir: Some(_),
+                ref missing
+            } if missing.len() == 4
+        ));
+
+        write_non_empty("encoder-model.int8.onnx");
+        write_non_empty("decoder_joint-model.int8.onnx");
+        write_non_empty("vocab.txt");
+        let partial = probe_voice_models_for_dir(Some(temp_dir.clone()));
+        assert_eq!(
+            partial,
+            VoiceModelsProbe::Ready {
+                dir: temp_dir.clone(),
+                has_silero_vad: false,
+            }
+        );
+
+        write_non_empty("silero_vad.onnx");
+        let ready = probe_voice_models_for_dir(Some(temp_dir.clone()));
+        assert_eq!(
+            ready,
+            VoiceModelsProbe::Ready {
+                dir: temp_dir.clone(),
+                has_silero_vad: true,
+            }
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

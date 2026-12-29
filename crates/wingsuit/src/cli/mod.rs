@@ -6,6 +6,7 @@
     reason = "interactive CLI prints daemon replies and confirmation prompts to the user terminal"
 )]
 
+use std::fmt::Write as _;
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -43,9 +44,10 @@ use crate::inference::{
 };
 use crate::mcp::{AbortSignal, McpServer};
 use crate::voice::{
-    DEFAULT_SPECULATIVE_FRAME_TTL, LocalVoicePipeline, ParakeetModelPaths, ParakeetTdtOrt,
-    PipeWireMicCapture, RmsVad, SileroVadOrt, SpeculativeScreenCapture, SpeechSignal, VadConfig,
-    VoiceDirectiveSource, WINGSUIT_MODEL_DIR_ENV,
+    DEFAULT_SPECULATIVE_FRAME_TTL, FetchReport, LocalVoicePipeline, ModelFileStatus,
+    ModelStatusReport, ParakeetModelPaths, ParakeetTdtOrt, PipeWireMicCapture, RmsVad,
+    SileroVadOrt, SpeculativeScreenCapture, SpeechSignal, VadConfig, VoiceDirectiveSource,
+    WINGSUIT_MODEL_DIR_ENV, fetch_default_models, model_status, resolve_model_dir,
 };
 
 /// Inference provider backend selected via `--provider`.
@@ -109,6 +111,29 @@ impl From<CliTakeoverProfile> for TakeoverProfile {
             CliTakeoverProfile::Assistive => Self::Assistive,
         }
     }
+}
+
+/// Subcommands for managing local ONNX voice models (`Silero VAD` + `Parakeet TDT`).
+#[derive(Debug, Subcommand)]
+pub enum ModelsCommand {
+    /// Download pinned Silero VAD v5 + Parakeet TDT v3 ONNX models (`$XDG_DATA_HOME/wingsuit/models`).
+    Fetch {
+        /// Target directory (defaults to `$WINGSUIT_MODEL_DIR` or `$XDG_DATA_HOME/wingsuit/models`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Re-download and overwrite existing files even if SHA-256 already matches.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Inspect local voice model presence, byte sizes, and optional SHA-256 integrity.
+    Status {
+        /// Model directory to inspect (defaults to `$WINGSUIT_MODEL_DIR` or `$XDG_DATA_HOME/wingsuit/models`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Verify SHA-256 checksums and fail if any required model file is missing or corrupt.
+        #[arg(long)]
+        verify: bool,
+    },
 }
 
 /// Supported CLI subcommands.
@@ -212,6 +237,11 @@ pub enum Command {
     },
     /// Inspect Wayland protocols, `ScreenCast` portal, Niri rules, and credentials (read-only).
     Doctor,
+    /// Download or inspect local ONNX voice models (`Silero VAD` + `Parakeet TDT`).
+    Models {
+        #[command(subcommand)]
+        action: ModelsCommand,
+    },
     /// Immediately halt autonomous actuation via Takeover (bind to `Super+Escape` in Niri).
     Abort {
         /// Optional reason shown on the overlay banner.
@@ -347,9 +377,16 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
     let socket = cli.socket.unwrap_or_else(default_socket_path);
     match cli.command {
         None | Some(Command::Version) => Ok(format!("wingsuit {}", env!("CARGO_PKG_VERSION"))),
-        Some(Command::Status) => query_status(&socket).await,
-        Some(Command::Doctor) => run_doctor_command(&socket).await,
-        Some(Command::Run {
+        Some(cmd) => dispatch_subcommand(socket, cmd).await,
+    }
+}
+
+async fn dispatch_subcommand(socket: PathBuf, command: Command) -> Result<String, PortError> {
+    match command {
+        Command::Status => query_status(&socket).await,
+        Command::Doctor => run_doctor_command(&socket).await,
+        Command::Models { action } => run_models_command(action).await,
+        Command::Run {
             dry_run: _,
             guide,
             armed,
@@ -367,23 +404,21 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
             asr_model_dir,
             output,
             no_overlay,
-        }) => {
+        } => {
             let arming = resolve_arming_mode(armed, guide);
-            let resolved_turns = max_turns.unwrap_or(if arming.allows_actuation() { 4 } else { 1 });
-            let planner = resolve_planner(
-                provider,
-                demo,
-                model,
-                base_url,
-                thinking_level,
-                computer_use,
-            );
             run_live_daemon(RunOptions {
                 socket,
                 arming,
                 takeover_profile: takeover_profile.into(),
-                max_turns: resolved_turns,
-                planner,
+                max_turns: max_turns.unwrap_or_else(|| default_max_turns(arming)),
+                planner: resolve_planner(
+                    provider,
+                    demo,
+                    model,
+                    base_url,
+                    thinking_level,
+                    computer_use,
+                ),
                 decision_monitor,
                 voice,
                 asr_model_dir,
@@ -393,14 +428,14 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
             })
             .await
         }
-        Some(Command::Mcp {
+        Command::Mcp {
             dry_run: _,
             guide,
             armed,
             takeover_profile,
             output,
             no_overlay,
-        }) => {
+        } => {
             run_mcp_server(
                 socket,
                 resolve_arming_mode(armed, guide),
@@ -410,8 +445,12 @@ pub async fn dispatch(cli: Cli) -> Result<String, PortError> {
             )
             .await
         }
-        Some(cmd) => send_and_format(&socket, &into_control_request(cmd)).await,
+        cmd => send_and_format(&socket, &into_control_request(cmd)?).await,
     }
+}
+
+const fn default_max_turns(arming: ArmingMode) -> usize {
+    if arming.allows_actuation() { 4 } else { 1 }
 }
 
 const fn resolve_arming_mode(armed: bool, guide: bool) -> ArmingMode {
@@ -476,18 +515,79 @@ async fn run_doctor_command(socket: &Path) -> Result<String, PortError> {
     Ok(formatted)
 }
 
-fn into_control_request(cmd: Command) -> ControlRequest {
+async fn run_models_command(action: ModelsCommand) -> Result<String, PortError> {
+    match action {
+        ModelsCommand::Fetch { dir, force } => {
+            let report = fetch_default_models(dir.as_deref(), force).await?;
+            Ok(format_fetch_report(&report))
+        }
+        ModelsCommand::Status { dir, verify } => {
+            let report = model_status(dir.as_deref(), verify)?;
+            Ok(format_model_status_report(&report))
+        }
+    }
+}
+
+fn format_fetch_report(report: &FetchReport) -> String {
+    let mut out = format!("models directory: {}", report.dir.display());
+    for item in &report.artifacts {
+        let verb = if item.downloaded {
+            "downloaded"
+        } else {
+            "cached"
+        };
+        let _ = write!(
+            out,
+            "\n[ok] {} ({verb}, {} bytes)",
+            item.filename, item.bytes
+        );
+    }
+    out
+}
+
+fn format_model_status_report(report: &ModelStatusReport) -> String {
+    let mut out = format!("models directory: {}", report.dir.display());
+    let mut has_missing = false;
+    for entry in &report.files {
+        if !entry.present {
+            has_missing = true;
+        }
+        let _ = write!(out, "\n{}", format_model_file_line(entry));
+    }
+    if has_missing {
+        out.push_str("\nhint: run `wingsuit models fetch` to download missing models");
+    }
+    out
+}
+
+fn format_model_file_line(entry: &ModelFileStatus) -> String {
+    if !entry.present {
+        return format!("[missing] {}", entry.filename);
+    }
+    let bytes = entry.bytes.unwrap_or(0);
+    match entry.sha256_matches {
+        Some(true) => format!("[ok] {} ({bytes} bytes, sha256 verified)", entry.filename),
+        Some(false) => format!("[fail] {} ({bytes} bytes, sha256 mismatch)", entry.filename),
+        None => format!("[ok] {} ({bytes} bytes)", entry.filename),
+    }
+}
+
+fn into_control_request(cmd: Command) -> Result<ControlRequest, PortError> {
     match cmd {
-        Command::Abort { reason } => ControlRequest::Abort { reason },
-        Command::Confirm => ControlRequest::Confirm,
-        Command::Deny => ControlRequest::Deny,
-        Command::Resume => ControlRequest::Resume,
-        Command::Instruct { instruction } => ControlRequest::Instruct { instruction },
+        Command::Abort { reason } => Ok(ControlRequest::Abort { reason }),
+        Command::Confirm => Ok(ControlRequest::Confirm),
+        Command::Deny => Ok(ControlRequest::Deny),
+        Command::Resume => Ok(ControlRequest::Resume),
+        Command::Instruct { instruction } => Ok(ControlRequest::Instruct { instruction }),
+        Command::Status => Ok(ControlRequest::Status),
         Command::Doctor
-        | Command::Status
+        | Command::Models { .. }
         | Command::Version
         | Command::Run { .. }
-        | Command::Mcp { .. } => ControlRequest::Status,
+        | Command::Mcp { .. } => Err(PortError::new(
+            "cli",
+            "command does not map to a control-socket request",
+        )),
     }
 }
 
@@ -598,26 +698,37 @@ fn build_live_inference(
     ))
 }
 
+fn resolve_voice_model_paths(model_dir: Option<&Path>) -> Result<ParakeetModelPaths, PortError> {
+    resolve_voice_model_paths_from(resolve_model_dir(model_dir))
+}
+
+fn resolve_voice_model_paths_from(
+    resolved_dir: Option<PathBuf>,
+) -> Result<ParakeetModelPaths, PortError> {
+    let dir = resolved_dir.ok_or_else(|| {
+        PortError::new(
+            "voice",
+            format!(
+                "`--voice` could not resolve a model directory; pass `--asr-model-dir <DIR>`, set `{WINGSUIT_MODEL_DIR_ENV}`, or run `wingsuit models fetch`"
+            ),
+        )
+    })?;
+    ParakeetModelPaths::from_dir(&dir).map_err(|err| {
+        PortError::new(
+            "voice",
+            format!(
+                "{}; run `wingsuit models fetch` to download local voice models",
+                err.message
+            ),
+        )
+    })
+}
+
 fn build_live_voice(
     model_dir: Option<&Path>,
     speech_signal: Arc<SpeechSignal>,
 ) -> Result<Box<dyn VoiceDirectiveSource + Send>, PortError> {
-    let resolved_dir = model_dir
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            std::env::var_os(WINGSUIT_MODEL_DIR_ENV)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
-        .ok_or_else(|| {
-            PortError::new(
-                "voice",
-                format!(
-                    "`--voice` requires `--asr-model-dir <DIR>` or `{WINGSUIT_MODEL_DIR_ENV}` pointing to local Parakeet TDT ONNX models"
-                ),
-            )
-        })?;
-    let paths = ParakeetModelPaths::from_dir(&resolved_dir)?;
+    let paths = resolve_voice_model_paths(model_dir)?;
     let asr = ParakeetTdtOrt::from_paths(&paths)?;
     if let Some(silero_path) = paths.silero_vad.as_deref() {
         let vad = SileroVadOrt::from_file(silero_path)?;
@@ -1254,7 +1365,7 @@ async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
     });
     if pinned_output.is_none() && pool_ctrl.len() > 1 {
         let hook_pool = pool_ctrl;
-        let hook_monitor = decision_monitor;
+        let hook_monitor = decision_monitor.clone();
         let hook_runtime = runtime;
         daemon = daemon.with_before_instruction_hook(move |instruction| {
             let live_snap = query_active_snapshot_best_effort();
@@ -1266,6 +1377,11 @@ async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
                 instruction,
             )?;
             Ok(())
+        });
+    }
+    if let Some(monitor) = decision_monitor {
+        daemon = daemon.with_goal_completion_hook(move |frame, instruction, history| {
+            monitor.check_goal_completed(frame, instruction, history)
         });
     }
     if let Some(voice) = voice_source {
@@ -1352,8 +1468,9 @@ mod tests {
     use clap::Parser as _;
 
     use super::{
-        Cli, CliProvider, CliTakeoverProfile, CliThinkingLevel, Command, PlannerChoice,
-        resolve_arming_mode, resolve_planner,
+        Cli, CliProvider, CliTakeoverProfile, CliThinkingLevel, Command, ModelsCommand,
+        PlannerChoice, dispatch, resolve_arming_mode, resolve_planner,
+        resolve_voice_model_paths_from,
     };
     use crate::inference::{GeminiToolMode, ThinkingLevel};
     use wingsuit_core::{ArmingMode, TakeoverProfile};
@@ -1544,6 +1661,157 @@ mod tests {
         assert_eq!(output.as_deref(), Some("DP-2"));
         assert!(Cli::try_parse_from(["wingsuit", "mcp", "--armed", "--guide"]).is_err());
         assert!(Cli::try_parse_from(["wingsuit", "mcp", "--armed", "--dry-run"]).is_err());
+    }
+
+    #[test]
+    fn parses_models_fetch_and_status_subcommands() {
+        let fetch_cli = Cli::try_parse_from([
+            "wingsuit",
+            "models",
+            "fetch",
+            "--dir",
+            "/tmp/wingsuit-models",
+            "--force",
+        ])
+        .expect("valid models fetch flags");
+        assert!(matches!(
+            fetch_cli.command,
+            Some(Command::Models {
+                action: ModelsCommand::Fetch {
+                    dir: Some(ref dir),
+                    force: true,
+                },
+            }) if dir == std::path::Path::new("/tmp/wingsuit-models")
+        ));
+
+        let status_cli = Cli::try_parse_from([
+            "wingsuit",
+            "models",
+            "status",
+            "--dir",
+            "/tmp/wingsuit-models",
+            "--verify",
+        ])
+        .expect("valid models status flags");
+        assert!(matches!(
+            status_cli.command,
+            Some(Command::Models {
+                action: ModelsCommand::Status {
+                    dir: Some(ref dir),
+                    verify: true,
+                },
+            }) if dir == std::path::Path::new("/tmp/wingsuit-models")
+        ));
+    }
+
+    #[test]
+    fn models_status_dispatch_allows_missing_and_verify_fails_on_missing_or_corrupt() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let dir =
+            std::env::temp_dir().join(format!("wingsuit-cli-models-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let ok_missing = rt
+            .block_on(dispatch(
+                Cli::try_parse_from([
+                    "wingsuit",
+                    "models",
+                    "status",
+                    "--dir",
+                    &dir.to_string_lossy(),
+                ])
+                .expect("parse status"),
+            ))
+            .expect("status without --verify succeeds even when missing");
+        assert!(ok_missing.contains("[missing] silero_vad.onnx"));
+        assert!(ok_missing.contains("wingsuit models fetch"));
+
+        let verify_missing = rt
+            .block_on(dispatch(
+                Cli::try_parse_from([
+                    "wingsuit",
+                    "models",
+                    "status",
+                    "--dir",
+                    &dir.to_string_lossy(),
+                    "--verify",
+                ])
+                .expect("parse status --verify"),
+            ))
+            .expect_err("status --verify must fail when files are missing");
+        assert!(verify_missing.to_string().contains("missing"));
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test fixture creates synthetic model files in isolated temp dir"
+        )]
+        for name in [
+            "silero_vad.onnx",
+            "encoder-model.onnx",
+            "decoder_joint-model.onnx",
+            "vocab.txt",
+        ] {
+            std::fs::write(dir.join(name), b"corrupt").expect("write fixture");
+        }
+        let verify_corrupt = rt
+            .block_on(dispatch(
+                Cli::try_parse_from([
+                    "wingsuit",
+                    "models",
+                    "status",
+                    "--dir",
+                    &dir.to_string_lossy(),
+                    "--verify",
+                ])
+                .expect("parse status --verify"),
+            ))
+            .expect_err("status --verify must fail on sha256 mismatch");
+        assert!(verify_corrupt.to_string().contains("SHA-256 mismatch"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_voice_model_paths_errors_with_fetch_hint_and_discovers_dir() {
+        let none_err = resolve_voice_model_paths_from(None)
+            .expect_err("missing resolution must provide fetch hint");
+        assert!(none_err.to_string().contains("wingsuit models fetch"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "wingsuit-cli-voice-discover-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let empty_err = resolve_voice_model_paths_from(Some(dir.clone()))
+            .expect_err("empty dir must error with fetch hint");
+        assert!(empty_err.to_string().contains("wingsuit models fetch"));
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test fixture writes synthetic Parakeet model files in temp dir"
+        )]
+        for name in [
+            "encoder-model.int8.onnx",
+            "decoder_joint-model.int8.onnx",
+            "vocab.txt",
+        ] {
+            std::fs::write(dir.join(name), b"stub").expect("write fixture");
+        }
+
+        let resolved = resolve_voice_model_paths_from(Some(dir.clone()))
+            .expect("auto-discovered files should resolve");
+        assert_eq!(resolved.encoder, dir.join("encoder-model.int8.onnx"));
+        assert_eq!(
+            resolved.decoder_joint,
+            dir.join("decoder_joint-model.int8.onnx")
+        );
+        assert_eq!(resolved.vocab, dir.join("vocab.txt"));
+        assert_eq!(resolved.silero_vad, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     mod routing_tests {
