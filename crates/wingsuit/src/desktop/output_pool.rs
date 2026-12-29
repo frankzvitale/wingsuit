@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tracing::warn;
 use wingsuit_core::{
     Annotation, DesktopAction, Frame, InputActuator, MonitorGeometry, OutputId, OverlaySurface,
-    PortError, ScreenCapture, correlate_stream_output,
+    PortError, ScreenCapture, SessionActivity, correlate_stream_output,
 };
 
 /// Tuple of port handles returned by [`OutputPool::split`].
@@ -607,6 +607,23 @@ impl<C, A, O: OverlaySurface> OverlaySurface for PooledOverlay<C, A, O> {
         let mut inner = lock_inner(&self.inner)?;
         inner.active_output_mut()?.overlay.clear()
     }
+
+    fn set_activity(&mut self, activity: SessionActivity) -> Result<(), PortError> {
+        let mut inner = lock_inner(&self.inner)?;
+        inner.active_output_mut()?.overlay.set_activity(activity)
+    }
+
+    fn render_with_activity(
+        &mut self,
+        annotations: &[Annotation],
+        activity: SessionActivity,
+    ) -> Result<(), PortError> {
+        let mut inner = lock_inner(&self.inner)?;
+        inner
+            .active_output_mut()?
+            .overlay
+            .render_with_activity(annotations, activity)
+    }
 }
 
 /// Correlates portal stream geometries `(position, size)` against compositor `outputs`,
@@ -701,6 +718,7 @@ mod tests {
         renders: usize,
         clears: usize,
         last_annotations: Vec<Annotation>,
+        activities: Vec<SessionActivity>,
     }
 
     impl OverlaySurface for RecordingOverlay {
@@ -713,6 +731,11 @@ mod tests {
         fn clear(&mut self) -> Result<(), PortError> {
             self.clears += 1;
             self.last_annotations.clear();
+            Ok(())
+        }
+
+        fn set_activity(&mut self, activity: SessionActivity) -> Result<(), PortError> {
+            self.activities.push(activity);
             Ok(())
         }
     }
@@ -1183,5 +1206,39 @@ mod tests {
             summary.as_slice(),
             &[("cap-1", true), ("cap-1", false), ("cap-2", true)]
         );
+    }
+
+    #[test]
+    fn pooled_overlay_forwards_set_activity_to_active_output() {
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let (pool, _dp1, dp2) = make_two_output_pool(&actions);
+        let (_capture, _actuator, mut overlay, controller) = pool.split();
+
+        overlay
+            .set_activity(SessionActivity::Thinking)
+            .expect("set activity on dp1");
+        controller.select_active(&dp2).expect("switch to dp2");
+        overlay
+            .set_activity(SessionActivity::Working)
+            .expect("set activity on dp2");
+        overlay
+            .render_with_activity(
+                &[Annotation::TextBanner {
+                    text: "done".into(),
+                }],
+                SessionActivity::Idle,
+            )
+            .expect("render_with_activity on dp2");
+
+        let inner = lock_inner(&pool.inner).expect("inner lock");
+        assert_eq!(
+            inner.outputs[0].overlay.activities,
+            vec![SessionActivity::Thinking]
+        );
+        assert_eq!(
+            inner.outputs[1].overlay.activities,
+            vec![SessionActivity::Working, SessionActivity::Idle]
+        );
+        assert_eq!(inner.outputs[1].overlay.renders, 1);
     }
 }
