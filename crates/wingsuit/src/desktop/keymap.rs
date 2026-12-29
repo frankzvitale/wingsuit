@@ -11,6 +11,16 @@ pub const MOD_SUPER: u32 = 1 << 6;
 
 /// Linux `evdev` keycode for Enter/Return (`KEY_ENTER`).
 pub const KEY_ENTER: u32 = 28;
+/// Linux `evdev` keycode for Left Ctrl (`KEY_LEFTCTRL`).
+pub const KEY_LEFTCTRL: u32 = 29;
+/// Linux `evdev` keycode for Left Shift (`KEY_LEFTSHIFT`).
+pub const KEY_LEFTSHIFT: u32 = 42;
+/// Linux `evdev` keycode for Left Alt (`KEY_LEFTALT`).
+pub const KEY_LEFTALT: u32 = 56;
+/// Linux `evdev` keycode for Left Meta/Super (`KEY_LEFTMETA`).
+pub const KEY_LEFTMETA: u32 = 125;
+
+const XKB_KEYCODE_OFFSET: u32 = 8;
 
 /// Linux `evdev` button codes (`BTN_LEFT`, `BTN_RIGHT`, `BTN_MIDDLE`).
 pub const fn mouse_button_code(button: MouseButton) -> u32 {
@@ -64,6 +74,67 @@ pub fn char_to_keystroke(ch: char) -> Option<KeyStroke> {
         return Some(stroke);
     }
     punctuation_keystroke(ch)
+}
+
+/// Converts an XKB modifier bitmask (`MOD_SHIFT`, `MOD_CTRL`, `MOD_ALT`, `MOD_SUPER`)
+/// into ordered Linux `evdev` modifier keycodes.
+pub fn modifier_mask_to_evdev_codes(modifiers: u32) -> Vec<u32> {
+    const MODIFIER_EVDEV: [(u32, u32); 4] = [
+        (MOD_SHIFT, KEY_LEFTSHIFT),
+        (MOD_CTRL, KEY_LEFTCTRL),
+        (MOD_ALT, KEY_LEFTALT),
+        (MOD_SUPER, KEY_LEFTMETA),
+    ];
+    MODIFIER_EVDEV
+        .iter()
+        .filter_map(|&(mask, code)| (modifiers & mask != 0).then_some(code))
+        .collect()
+}
+
+/// Looks up `ch` in an XKB [`xkb::Keymap`] across shift levels `0..=1`, returning
+/// `(evdev_keycode, needs_shift)`.
+///
+/// Guards against `KEY_NoSymbol` and subtracts the XKB `+8` keycode offset safely so
+/// XKB keycodes `< 8` or `8` (`KEY_RESERVED`) are never emitted.
+pub fn xkb_keymap_char_to_keystroke(keymap: &xkb::Keymap, ch: char) -> Option<(u32, bool)> {
+    let target = xkb::utf32_to_keysym(u32::from(ch));
+    if target.raw() == xkb::keysyms::KEY_NoSymbol {
+        return None;
+    }
+    let min_raw = keymap.min_keycode().raw();
+    let max_raw = keymap.max_keycode().raw();
+    (0..=1).find_map(|level| {
+        find_evdev_in_level(keymap, min_raw, max_raw, level, target)
+            .map(|evdev| (evdev, level == 1))
+    })
+}
+
+fn find_evdev_in_level(
+    keymap: &xkb::Keymap,
+    min_raw: u32,
+    max_raw: u32,
+    level: xkb::LevelIndex,
+    target: xkb::Keysym,
+) -> Option<u32> {
+    (min_raw..=max_raw).find_map(|raw| xkb_keycode_matches_at_level(keymap, raw, level, target))
+}
+
+fn xkb_keycode_matches_at_level(
+    keymap: &xkb::Keymap,
+    raw_keycode: u32,
+    level: xkb::LevelIndex,
+    target: xkb::Keysym,
+) -> Option<u32> {
+    let evdev = raw_keycode.checked_sub(XKB_KEYCODE_OFFSET)?;
+    if evdev == 0 {
+        return None;
+    }
+    let keycode = xkb::Keycode::new(raw_keycode);
+    if keymap.num_layouts_for_key(keycode) == 0 || keymap.num_levels_for_key(keycode, 0) <= level {
+        return None;
+    }
+    let syms = keymap.key_get_syms_by_level(keycode, 0, level);
+    syms.contains(&target).then_some(evdev)
 }
 
 /// Resolves a named key combination (e.g., `["ctrl", "c"]` or `["Super", "Escape"]`) into
@@ -334,5 +405,69 @@ mod tests {
                 "keymap failed for {phrase}: {keys:?}"
             );
         }
+    }
+
+    #[test]
+    fn maps_modifier_mask_to_evdev_codes() {
+        assert_eq!(modifier_mask_to_evdev_codes(0), Vec::<u32>::new());
+        assert_eq!(modifier_mask_to_evdev_codes(MOD_SHIFT), vec![42]);
+        assert_eq!(modifier_mask_to_evdev_codes(MOD_CTRL), vec![29]);
+        assert_eq!(modifier_mask_to_evdev_codes(MOD_ALT), vec![56]);
+        assert_eq!(modifier_mask_to_evdev_codes(MOD_SUPER), vec![125]);
+        assert_eq!(
+            modifier_mask_to_evdev_codes(MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER),
+            vec![42, 29, 56, 125]
+        );
+    }
+
+    fn compile_test_us_keymap() -> xkb::Keymap {
+        let raw_keymap = compile_us_xkb_keymap().expect("us keymap");
+        let text = std::str::from_utf8(&raw_keymap)
+            .expect("utf8 keymap")
+            .trim_end_matches('\0');
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        xkb::Keymap::new_from_string(
+            &context,
+            text.to_owned(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("parse US keymap")
+    }
+
+    #[test]
+    fn xkb_keymap_char_lookup_maps_us_characters() {
+        let keymap = compile_test_us_keymap();
+        assert_eq!(
+            xkb_keymap_char_to_keystroke(&keymap, 'a'),
+            Some((30, false))
+        );
+        assert_eq!(xkb_keymap_char_to_keystroke(&keymap, 'A'), Some((30, true)));
+        assert_eq!(xkb_keymap_char_to_keystroke(&keymap, ':'), Some((39, true)));
+        assert_eq!(
+            xkb_keymap_char_to_keystroke(&keymap, ' '),
+            Some((57, false))
+        );
+    }
+
+    #[test]
+    fn xkb_keymap_char_lookup_guards_unmapped_and_reserved_keycodes() {
+        let keymap = compile_test_us_keymap();
+
+        // Non-ASCII / unmapped characters in US layout return None.
+        assert_eq!(xkb_keymap_char_to_keystroke(&keymap, 'é'), None);
+        assert_eq!(xkb_keymap_char_to_keystroke(&keymap, '🚀'), None);
+
+        // NUL (where utf32_to_keysym yields KEY_NoSymbol) returns None.
+        assert_eq!(
+            xkb::utf32_to_keysym(u32::from('\0')).raw(),
+            xkb::keysyms::KEY_NoSymbol
+        );
+        assert_eq!(xkb_keymap_char_to_keystroke(&keymap, '\0'), None);
+
+        // Verify XKB keycode < 8 or == 8 guard against KEY_RESERVED (0).
+        let keysym_a = xkb::utf32_to_keysym(u32::from('a'));
+        assert_eq!(xkb_keycode_matches_at_level(&keymap, 7, 0, keysym_a), None);
+        assert_eq!(xkb_keycode_matches_at_level(&keymap, 8, 0, keysym_a), None);
     }
 }

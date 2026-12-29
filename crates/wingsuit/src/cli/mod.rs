@@ -15,9 +15,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tokio::sync::{oneshot, watch};
 use tracing::warn;
 use wingsuit_core::{
-    ArmingMode, DesktopAction, InferenceBackend, InputActuator, OutputId, OverlaySurface,
-    PortError, SafetyGate, ScreenCapture, Session, TakeoverProfile, TurnRequest, TurnResponse,
-    correlate_stream_output,
+    ArmingMode, DesktopAction, InferenceBackend, InputActuator, MonitorGeometry, OutputId,
+    OutputTransform, OverlaySurface, PortError, SafetyGate, ScreenCapture, Session,
+    TakeoverProfile, TurnRequest, TurnResponse, correlate_stream_output,
 };
 
 use crate::cuda_compiled;
@@ -28,9 +28,10 @@ use crate::daemon::{
 };
 use crate::desktop::compositor_ipc::route_instruction_to_monitor;
 use crate::desktop::{
-    CapturedStreamHandle, CompositorSnapshot, OutputBinding, OutputPool, OutputPoolController,
-    StreamGeometry, WaylandOverlay, WaylandScreenCapture, WaylandVirtualInput, bind_output_ids,
-    is_strong_local_match, query_active_compositor_snapshot,
+    CapturedStreamHandle, CompositorSnapshot, EisInputActuator, OutputBinding,
+    OutputCaptureOverlay, OutputPool, OutputPoolController, StreamGeometry, WaylandOverlay,
+    WaylandScreenCapture, WaylandVirtualInput, bind_output_ids, is_strong_local_match,
+    query_active_compositor_snapshot,
 };
 use crate::doctor::run_live_doctor;
 use crate::inference::{
@@ -235,15 +236,37 @@ pub enum Command {
 }
 
 #[derive(Debug)]
-enum LiveActuator {
-    Armed(WaylandVirtualInput),
+enum LiveActuator<W = WaylandVirtualInput, E = EisInputActuator> {
+    Wayland(W),
+    Eis(E),
     DryRun(DryRunNoopActuator),
 }
 
-impl InputActuator for LiveActuator {
+#[cfg(test)]
+impl<W: PartialEq, E: PartialEq> PartialEq for LiveActuator<W, E> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Wayland(a), Self::Wayland(b)) => a == b,
+            (Self::Eis(a), Self::Eis(b)) => a == b,
+            (Self::DryRun(_), Self::DryRun(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+impl<W> LiveActuator<W, EisInputActuator> {
+    fn set_target_geometry(&mut self, geometry: Option<MonitorGeometry>) {
+        if let Self::Eis(inner) = self {
+            inner.set_target_geometry(geometry);
+        }
+    }
+}
+
+impl<W: InputActuator, E: InputActuator> InputActuator for LiveActuator<W, E> {
     fn execute(&mut self, action: &DesktopAction) -> Result<(), PortError> {
         match self {
-            Self::Armed(inner) => inner.execute(action),
+            Self::Wayland(inner) => inner.execute(action),
+            Self::Eis(inner) => inner.execute(action),
             Self::DryRun(inner) => inner.execute(action),
         }
     }
@@ -628,29 +651,75 @@ fn query_active_snapshot_best_effort() -> Option<CompositorSnapshot> {
     }
 }
 
-fn resolve_target_output(
+fn synthesize_stream_geometry(
+    name: &str,
+    stream_geometry: StreamGeometry,
+) -> Option<MonitorGeometry> {
+    let (width, height) = stream_geometry.size.filter(|&(w, h)| w > 0 && h > 0)?;
+    let id = OutputId::new(name).or_else(|| OutputId::new("output-0"))?;
+    let (logical_x, logical_y) = stream_geometry.position.unwrap_or((0, 0));
+    Some(MonitorGeometry {
+        id,
+        logical_x,
+        logical_y,
+        logical_width: width,
+        logical_height: height,
+        physical_width: width,
+        physical_height: height,
+        scale_milli: 1000,
+        transform: OutputTransform::Normal,
+    })
+}
+
+fn resolve_target_from_snapshot(
     explicit: Option<&str>,
     stream_geometry: StreamGeometry,
-) -> Option<String> {
-    if let Some(name) = explicit.filter(|s| !s.trim().is_empty()) {
-        return Some(name.trim().to_owned());
+    snapshot: Option<&CompositorSnapshot>,
+) -> (Option<String>, Option<MonitorGeometry>) {
+    if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let geom = snapshot
+            .and_then(|snap| snap.outputs.iter().find(|o| o.id.as_str() == name).cloned())
+            .or_else(|| synthesize_stream_geometry(name, stream_geometry));
+        return (Some(name.to_owned()), geom);
     }
-    let snapshot = query_active_snapshot_best_effort()?;
+    let Some(snap) = snapshot else {
+        return (
+            None,
+            synthesize_stream_geometry("output-0", stream_geometry),
+        );
+    };
     if let Some(geom) = correlate_stream_output(
-        &snapshot.outputs,
+        &snap.outputs,
         stream_geometry.position,
         stream_geometry.size,
     ) {
-        return Some(geom.id.as_str().to_owned());
+        return (Some(geom.id.as_str().to_owned()), Some(geom.clone()));
     }
-    if let Some(focused) = snapshot.focused_output {
+    if let Some(focused) = snap.focused_output.as_ref() {
         warn!(
             fallback = focused.as_str(),
             "could not uniquely correlate ScreenCast stream to a compositor output; falling back to focused output"
         );
-        return Some(focused.as_str().to_owned());
+        let geom = snap
+            .outputs
+            .iter()
+            .find(|o| &o.id == focused)
+            .cloned()
+            .or_else(|| synthesize_stream_geometry(focused.as_str(), stream_geometry));
+        return (Some(focused.as_str().to_owned()), geom);
     }
-    None
+    (
+        None,
+        synthesize_stream_geometry("output-0", stream_geometry),
+    )
+}
+
+fn resolve_target_output_and_geometry(
+    explicit: Option<&str>,
+    stream_geometry: StreamGeometry,
+) -> (Option<String>, Option<MonitorGeometry>) {
+    let snapshot = query_active_snapshot_best_effort();
+    resolve_target_from_snapshot(explicit, stream_geometry, snapshot.as_ref())
 }
 
 fn connect_overlay(enable_overlay: bool, target_output: Option<&str>) -> WaylandOverlay {
@@ -661,17 +730,53 @@ fn connect_overlay(enable_overlay: bool, target_output: Option<&str>) -> Wayland
     }
 }
 
-fn connect_actuator(
+async fn select_actuator_with<W, E, ConnectW, WFut, ConnectE, EFut>(
+    arming: ArmingMode,
+    connect_wayland: ConnectW,
+    connect_eis: ConnectE,
+) -> Result<LiveActuator<W, E>, PortError>
+where
+    ConnectW: FnOnce() -> WFut,
+    WFut: std::future::Future<Output = Result<W, PortError>>,
+    ConnectE: FnOnce() -> EFut,
+    EFut: std::future::Future<Output = Result<E, PortError>>,
+{
+    if !arming.allows_actuation() {
+        return Ok(LiveActuator::DryRun(DryRunNoopActuator));
+    }
+    match connect_wayland().await {
+        Ok(wayland) => Ok(LiveActuator::Wayland(wayland)),
+        Err(wl_err) => {
+            warn!(
+                error = %wl_err,
+                "native Wayland virtual input unavailable; falling back to RemoteDesktop/EIS"
+            );
+            match connect_eis().await {
+                Ok(eis) => Ok(LiveActuator::Eis(eis)),
+                Err(eis_err) => Err(PortError::new(
+                    "input",
+                    format!(
+                        "Wayland virtual input failed ({wl_err}); EIS fallback failed ({eis_err})"
+                    ),
+                )),
+            }
+        }
+    }
+}
+
+async fn connect_actuator(
     arming: ArmingMode,
     runtime: tokio::runtime::Handle,
     target_output: Option<&str>,
+    target_geometry: Option<MonitorGeometry>,
 ) -> Result<LiveActuator, PortError> {
-    match arming {
-        ArmingMode::Armed => Ok(LiveActuator::Armed(
-            WaylandVirtualInput::connect_for_output(runtime, target_output)?,
-        )),
-        ArmingMode::DryRun | ArmingMode::Guide => Ok(LiveActuator::DryRun(DryRunNoopActuator)),
-    }
+    let runtime_for_wl = runtime.clone();
+    select_actuator_with(
+        arming,
+        || async move { WaylandVirtualInput::connect_for_output(runtime_for_wl, target_output) },
+        || EisInputActuator::connect(runtime, target_geometry),
+    )
+    .await
 }
 
 async fn run_mcp_server(
@@ -683,9 +788,11 @@ async fn run_mcp_server(
 ) -> Result<String, PortError> {
     let runtime = tokio::runtime::Handle::current();
     let capture = WaylandScreenCapture::connect().await?;
-    let target_output = resolve_target_output(output.as_deref(), capture.stream_geometry());
+    let (target_output, target_geometry) =
+        resolve_target_output_and_geometry(output.as_deref(), capture.stream_geometry());
     let overlay = connect_overlay(enable_overlay, target_output.as_deref());
-    let actuator = connect_actuator(arming, runtime, target_output.as_deref())?;
+    let actuator =
+        connect_actuator(arming, runtime, target_output.as_deref(), target_geometry).await?;
     let session =
         Session::with_takeover_profile(arming, SafetyGate::conservative(), takeover_profile);
     let abort_signal: AbortSignal = Arc::new(Mutex::new(None));
@@ -893,7 +1000,131 @@ where
     Ok(pool_ctrl.active_output())
 }
 
-fn build_output_pool(
+fn resolve_pool_output_entries(
+    outputs: &[MonitorGeometry],
+    stream_geometries: &[StreamGeometry],
+) -> Vec<(OutputId, Option<MonitorGeometry>)> {
+    let bounds: Vec<_> = stream_geometries
+        .iter()
+        .map(|geom| (geom.position, geom.size))
+        .collect();
+    bind_output_ids(outputs, &bounds)
+        .into_iter()
+        .zip(stream_geometries)
+        .map(|((id, geometry), stream_geom)| {
+            let resolved =
+                geometry.or_else(|| synthesize_stream_geometry(id.as_str(), *stream_geom));
+            (id, resolved)
+        })
+        .collect()
+}
+
+fn build_capture_overlay_entries(
+    enable_overlay: bool,
+    streams: Vec<CapturedStreamHandle>,
+    resolved_ids: Vec<(OutputId, Option<MonitorGeometry>)>,
+) -> Vec<OutputCaptureOverlay<CapturedStreamHandle, WaylandOverlay>> {
+    streams
+        .into_iter()
+        .zip(resolved_ids)
+        .map(|(capture, (id, geometry))| {
+            let overlay = connect_overlay(enable_overlay, Some(id.as_str()));
+            OutputCaptureOverlay {
+                id,
+                geometry,
+                capture,
+                overlay,
+            }
+        })
+        .collect()
+}
+
+fn build_wayland_output_pool(
+    enable_overlay: bool,
+    runtime: &tokio::runtime::Handle,
+    first_entry: OutputBinding<CapturedStreamHandle, LiveActuator, WaylandOverlay>,
+    remaining: impl Iterator<Item = (CapturedStreamHandle, (OutputId, Option<MonitorGeometry>))>,
+) -> Result<OutputPool<CapturedStreamHandle, LiveActuator, WaylandOverlay>, PortError> {
+    let mut bindings = vec![first_entry];
+    for (capture, (id, geometry)) in remaining {
+        let overlay = connect_overlay(enable_overlay, Some(id.as_str()));
+        let actuator = LiveActuator::Wayland(WaylandVirtualInput::connect_for_output(
+            runtime.clone(),
+            Some(id.as_str()),
+        )?);
+        bindings.push(OutputBinding {
+            id,
+            geometry,
+            capture,
+            actuator,
+            overlay,
+        });
+    }
+    Ok(
+        OutputPool::new(bindings).with_capture_switch_hook(|cap, shared_epoch| {
+            cap.attach_shared_damage_epoch(shared_epoch);
+        }),
+    )
+}
+
+async fn build_armed_output_pool(
+    enable_overlay: bool,
+    runtime: &tokio::runtime::Handle,
+    streams: Vec<CapturedStreamHandle>,
+    resolved_ids: Vec<(OutputId, Option<MonitorGeometry>)>,
+) -> Result<OutputPool<CapturedStreamHandle, LiveActuator, WaylandOverlay>, PortError> {
+    let mut iter = streams.into_iter().zip(resolved_ids);
+    let Some((first_cap, (first_id, first_geom))) = iter.next() else {
+        return Err(PortError::new(
+            "capture",
+            "portal returned no PipeWire streams",
+        ));
+    };
+    let first_actuator = connect_actuator(
+        ArmingMode::Armed,
+        runtime.clone(),
+        Some(first_id.as_str()),
+        first_geom.clone(),
+    )
+    .await?;
+    let first_overlay = connect_overlay(enable_overlay, Some(first_id.as_str()));
+
+    if matches!(first_actuator, LiveActuator::Wayland(_)) {
+        let first_binding = OutputBinding {
+            id: first_id,
+            geometry: first_geom,
+            capture: first_cap,
+            actuator: first_actuator,
+            overlay: first_overlay,
+        };
+        return build_wayland_output_pool(enable_overlay, runtime, first_binding, iter);
+    }
+
+    let mut entries = vec![OutputCaptureOverlay {
+        id: first_id,
+        geometry: first_geom,
+        capture: first_cap,
+        overlay: first_overlay,
+    }];
+    for (capture, (id, geometry)) in iter {
+        let overlay = connect_overlay(enable_overlay, Some(id.as_str()));
+        entries.push(OutputCaptureOverlay {
+            id,
+            geometry,
+            capture,
+            overlay,
+        });
+    }
+    Ok(OutputPool::with_shared_actuator(entries, first_actuator)
+        .with_capture_switch_hook(|cap, shared_epoch| {
+            cap.attach_shared_damage_epoch(shared_epoch);
+        })
+        .with_actuator_switch_hook(|act, geom| {
+            act.set_target_geometry(geom.cloned());
+        }))
+}
+
+async fn build_output_pool(
     arming: ArmingMode,
     enable_overlay: bool,
     explicit_output: Option<&str>,
@@ -907,29 +1138,20 @@ fn build_output_pool(
             "portal returned no PipeWire streams",
         ));
     }
-    let geometries: Vec<_> = streams
+    let stream_geometries: Vec<_> = streams
         .iter()
-        .map(|stream| {
-            let geom = stream.stream_geometry();
-            (geom.position, geom.size)
-        })
+        .map(CapturedStreamHandle::stream_geometry)
         .collect();
-    let bound_ids = bind_output_ids(&snapshot.outputs, &geometries);
-    let mut bindings = Vec::with_capacity(streams.len());
-    for (capture, (id, geometry)) in streams.into_iter().zip(bound_ids) {
-        let overlay = connect_overlay(enable_overlay, Some(id.as_str()));
-        let actuator = connect_actuator(arming, runtime.clone(), Some(id.as_str()))?;
-        bindings.push(OutputBinding {
-            id,
-            geometry,
-            capture,
-            actuator,
-            overlay,
-        });
-    }
-    let pool = OutputPool::new(bindings).with_capture_switch_hook(|cap, shared_epoch| {
-        cap.attach_shared_damage_epoch(shared_epoch);
-    });
+    let resolved_ids = resolve_pool_output_entries(&snapshot.outputs, &stream_geometries);
+    let pool = if arming == ArmingMode::Armed {
+        build_armed_output_pool(enable_overlay, runtime, streams, resolved_ids).await?
+    } else {
+        let entries = build_capture_overlay_entries(enable_overlay, streams, resolved_ids);
+        OutputPool::with_shared_actuator(entries, LiveActuator::DryRun(DryRunNoopActuator))
+            .with_capture_switch_hook(|cap, shared_epoch| {
+                cap.attach_shared_damage_epoch(shared_epoch);
+            })
+    };
     select_initial_output(&pool, explicit_output, snapshot.focused_output.as_ref())?;
     Ok(pool)
 }
@@ -998,7 +1220,8 @@ async fn run_live_daemon(options: RunOptions) -> Result<String, PortError> {
         &runtime,
         streams,
         &snapshot,
-    )?;
+    )
+    .await?;
     let (pooled_capture, pooled_actuator, pooled_overlay, pool_ctrl) = pool.split();
     let capture = SpeculativeScreenCapture::new(
         pooled_capture,
@@ -1584,6 +1807,209 @@ mod tests {
                 ctrl.active_output().as_ref().map(OutputId::as_str),
                 Some("DP-1")
             );
+        }
+
+        #[test]
+        fn select_actuator_with_skips_connectors_in_dry_run_and_guide() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            use super::super::{LiveActuator, select_actuator_with};
+            use wingsuit_core::{ArmingMode, PortError};
+
+            let rt = tokio::runtime::Runtime::new().expect("rt");
+            for mode in [ArmingMode::DryRun, ArmingMode::Guide] {
+                let wl_calls = AtomicUsize::new(0);
+                let eis_calls = AtomicUsize::new(0);
+                let chosen = rt
+                    .block_on(select_actuator_with(
+                        mode,
+                        || async {
+                            wl_calls.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, PortError>("wayland")
+                        },
+                        || async {
+                            eis_calls.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, PortError>("eis")
+                        },
+                    ))
+                    .expect("dry-run/guide must succeed");
+                assert!(matches!(chosen, LiveActuator::DryRun(_)));
+                assert_eq!(
+                    (
+                        wl_calls.load(Ordering::SeqCst),
+                        eis_calls.load(Ordering::SeqCst)
+                    ),
+                    (0, 0)
+                );
+            }
+        }
+
+        #[test]
+        fn select_actuator_with_prefers_wayland_then_falls_back_to_eis() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            use super::super::{LiveActuator, select_actuator_with};
+            use wingsuit_core::{ArmingMode, PortError};
+
+            let rt = tokio::runtime::Runtime::new().expect("rt");
+            let wl_calls = AtomicUsize::new(0);
+            let eis_calls = AtomicUsize::new(0);
+            let chosen = rt
+                .block_on(select_actuator_with(
+                    ArmingMode::Armed,
+                    || async {
+                        wl_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, PortError>("wayland")
+                    },
+                    || async {
+                        eis_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, PortError>("eis")
+                    },
+                ))
+                .expect("wayland primary must succeed");
+            assert_eq!(chosen, LiveActuator::Wayland("wayland"));
+            assert_eq!(
+                (
+                    wl_calls.load(Ordering::SeqCst),
+                    eis_calls.load(Ordering::SeqCst)
+                ),
+                (1, 0)
+            );
+
+            let chosen = rt
+                .block_on(select_actuator_with(
+                    ArmingMode::Armed,
+                    || async {
+                        wl_calls.fetch_add(1, Ordering::SeqCst);
+                        Err::<&str, _>(PortError::new("input", "missing virtual-pointer global"))
+                    },
+                    || async {
+                        eis_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, PortError>("eis")
+                    },
+                ))
+                .expect("eis fallback must succeed");
+            assert_eq!(chosen, LiveActuator::Eis("eis"));
+            assert_eq!(
+                (
+                    wl_calls.load(Ordering::SeqCst),
+                    eis_calls.load(Ordering::SeqCst)
+                ),
+                (2, 1)
+            );
+        }
+
+        #[test]
+        fn select_actuator_with_reports_both_errors_when_wayland_and_eis_fail() {
+            use super::super::select_actuator_with;
+            use wingsuit_core::{ArmingMode, PortError};
+
+            let rt = tokio::runtime::Runtime::new().expect("rt");
+            let err = rt
+                .block_on(select_actuator_with(
+                    ArmingMode::Armed,
+                    || async { Err::<&str, _>(PortError::new("input", "no wl protocol")) },
+                    || async { Err::<&str, _>(PortError::new("eis_input", "portal denied")) },
+                ))
+                .expect_err("double failure must return Err");
+            assert_eq!(err.context, "input");
+            assert!(err.message.contains("no wl protocol"));
+            assert!(err.message.contains("portal denied"));
+        }
+
+        #[test]
+        fn synthesizes_fallback_stream_geometry_when_compositor_ipc_is_absent() {
+            use super::super::resolve_pool_output_entries;
+            use crate::desktop::StreamGeometry;
+
+            let stream_geoms = [
+                StreamGeometry {
+                    position: Some((1920, 0)),
+                    size: Some((2560, 1440)),
+                },
+                StreamGeometry {
+                    position: None,
+                    size: None,
+                },
+            ];
+
+            let entries = resolve_pool_output_entries(&[], &stream_geoms);
+            assert_eq!(entries.len(), 2);
+            let synth = entries[0]
+                .1
+                .as_ref()
+                .expect("StreamGeometry with size must synthesize MonitorGeometry");
+            assert_eq!(
+                (
+                    entries[0].0.as_str(),
+                    synth.logical_x,
+                    synth.logical_y,
+                    synth.logical_width,
+                    synth.logical_height,
+                    synth.scale_milli,
+                    synth.transform,
+                ),
+                (
+                    "output-0",
+                    1920,
+                    0,
+                    2560,
+                    1440,
+                    1000,
+                    OutputTransform::Normal
+                )
+            );
+            assert_eq!(entries[1].0.as_str(), "output-1");
+            assert!(entries[1].1.is_none());
+        }
+
+        #[test]
+        fn compositor_ipc_match_wins_over_stream_geometry_synthesis_and_mcp_resolves_targets() {
+            use super::super::{resolve_pool_output_entries, resolve_target_from_snapshot};
+            use crate::desktop::StreamGeometry;
+
+            let stream_geom = StreamGeometry {
+                position: Some((1920, 0)),
+                size: Some((2560, 1440)),
+            };
+            let ipc_outputs = [MonitorGeometry {
+                id: OutputId::new("HDMI-A-1").expect("id"),
+                logical_x: 1920,
+                logical_y: 0,
+                logical_width: 1280,
+                logical_height: 720,
+                physical_width: 2560,
+                physical_height: 1440,
+                scale_milli: 2000,
+                transform: OutputTransform::Normal,
+            }];
+            let ipc_entries = resolve_pool_output_entries(&ipc_outputs, &[stream_geom]);
+            let matched = ipc_entries[0].1.as_ref().expect("ipc match");
+            assert_eq!(
+                (
+                    ipc_entries[0].0.as_str(),
+                    matched.scale_milli,
+                    matched.logical_width
+                ),
+                ("HDMI-A-1", 2000, 1280)
+            );
+
+            let (target_out, target_geom) = resolve_target_from_snapshot(None, stream_geom, None);
+            assert!(target_out.is_none());
+            let target_geom = target_geom.expect("fallback geometry for MCP");
+            assert_eq!(
+                (
+                    target_geom.logical_x,
+                    target_geom.logical_width,
+                    target_geom.logical_height
+                ),
+                (1920, 2560, 1440)
+            );
+
+            let (explicit_out, explicit_geom) =
+                resolve_target_from_snapshot(Some("DP-3"), stream_geom, None);
+            assert_eq!(explicit_out.as_deref(), Some("DP-3"));
+            assert_eq!(explicit_geom.expect("explicit synth").id.as_str(), "DP-3");
         }
     }
 }

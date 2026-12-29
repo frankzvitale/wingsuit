@@ -19,6 +19,7 @@ const MAX_RESTORE_TOKEN_LEN: usize = 256;
 const MAX_TOKEN_FILE_BYTES: u64 = 1024;
 const APP_STATE_SUBDIR: &str = "wingsuit";
 const RESTORE_TOKEN_FILE_NAME: &str = "screencast_restore_token";
+const REMOTE_DESKTOP_RESTORE_TOKEN_FILE_NAME: &str = "remote_desktop_restore_token";
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -27,14 +28,27 @@ static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// `$HOME/.local/state/wingsuit/screencast_restore_token`.
 #[must_use]
 pub fn default_restore_token_path() -> Option<PathBuf> {
+    default_state_token_path(RESTORE_TOKEN_FILE_NAME)
+}
+
+/// Resolves the default `RemoteDesktop` restore-token file path:
+/// `$XDG_STATE_HOME/wingsuit/remote_desktop_restore_token`, falling back to
+/// `$HOME/.local/state/wingsuit/remote_desktop_restore_token`.
+#[must_use]
+pub fn default_remote_desktop_restore_token_path() -> Option<PathBuf> {
+    default_state_token_path(REMOTE_DESKTOP_RESTORE_TOKEN_FILE_NAME)
+}
+
+fn default_state_token_path(file_name: &str) -> Option<PathBuf> {
     let xdg_state = env::var_os("XDG_STATE_HOME");
     let home = env::var_os("HOME");
-    resolve_restore_token_path(xdg_state.as_deref(), home.as_deref())
+    resolve_restore_token_path(xdg_state.as_deref(), home.as_deref(), file_name)
 }
 
 fn resolve_restore_token_path(
     xdg_state_home: Option<&OsStr>,
     home: Option<&OsStr>,
+    file_name: &str,
 ) -> Option<PathBuf> {
     let base = xdg_state_home
         .filter(|value| !value.is_empty())
@@ -43,7 +57,7 @@ fn resolve_restore_token_path(
             home.filter(|value| !value.is_empty())
                 .map(|value| PathBuf::from(value).join(".local").join("state"))
         })?;
-    Some(base.join(APP_STATE_SUBDIR).join(RESTORE_TOKEN_FILE_NAME))
+    Some(base.join(APP_STATE_SUBDIR).join(file_name))
 }
 
 fn is_valid_restore_token(token: &str) -> bool {
@@ -396,6 +410,7 @@ mod tests {
         let xdg = resolve_restore_token_path(
             Some(OsStr::new("/custom/state")),
             Some(OsStr::new("/home/alice")),
+            RESTORE_TOKEN_FILE_NAME,
         );
         assert_eq!(
             xdg,
@@ -404,8 +419,11 @@ mod tests {
             ))
         );
 
-        let fallback =
-            resolve_restore_token_path(Some(OsStr::new("")), Some(OsStr::new("/home/alice")));
+        let fallback = resolve_restore_token_path(
+            Some(OsStr::new("")),
+            Some(OsStr::new("/home/alice")),
+            RESTORE_TOKEN_FILE_NAME,
+        );
         assert_eq!(
             fallback,
             Some(PathBuf::from(
@@ -413,6 +431,40 @@ mod tests {
             ))
         );
 
-        assert_eq!(resolve_restore_token_path(None, None), None);
+        assert_eq!(
+            resolve_restore_token_path(None, None, RESTORE_TOKEN_FILE_NAME),
+            None
+        );
+    }
+
+    #[test]
+    fn resolves_remote_desktop_restore_token_path() {
+        let xdg = resolve_restore_token_path(
+            Some(OsStr::new("/custom/state")),
+            Some(OsStr::new("/home/alice")),
+            REMOTE_DESKTOP_RESTORE_TOKEN_FILE_NAME,
+        );
+        assert_eq!(
+            xdg,
+            Some(PathBuf::from(
+                "/custom/state/wingsuit/remote_desktop_restore_token"
+            ))
+        );
+
+        let fallback = resolve_restore_token_path(
+            None,
+            Some(OsStr::new("/home/alice")),
+            REMOTE_DESKTOP_RESTORE_TOKEN_FILE_NAME,
+        );
+        assert_eq!(
+            fallback,
+            Some(PathBuf::from(
+                "/home/alice/.local/state/wingsuit/remote_desktop_restore_token"
+            ))
+        );
+
+        if let Some(resolved) = default_remote_desktop_restore_token_path() {
+            assert!(resolved.ends_with("wingsuit/remote_desktop_restore_token"));
+        }
     }
 }
