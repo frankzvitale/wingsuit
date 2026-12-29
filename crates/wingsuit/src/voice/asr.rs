@@ -12,6 +12,7 @@ use ort::session::Session;
 use ort::value::Tensor;
 use wingsuit_core::PortError;
 
+use crate::voice::models::VoiceModelInventory;
 use crate::voice::ort_runtime::build_ort_session;
 use crate::voice::ring_buffer::VOICE_SAMPLE_RATE_HZ;
 
@@ -55,28 +56,26 @@ impl ParakeetModelPaths {
     ///
     /// Returns [`PortError`] listing any missing required file.
     pub fn from_dir(dir: &Path) -> Result<Self, PortError> {
-        let encoder = find_first_existing(dir, &["encoder-model.onnx", "encoder.onnx"])
-            .ok_or_else(|| {
-                PortError::new(
-                    "asr",
-                    format!(
-                        "missing Parakeet encoder (`encoder-model.onnx`) in {}",
-                        dir.display()
-                    ),
-                )
-            })?;
-        let decoder_joint =
-            find_first_existing(dir, &["decoder_joint-model.onnx", "decoder_joint.onnx"])
-                .ok_or_else(|| {
-                    PortError::new(
-                        "asr",
-                        format!(
-                            "missing Parakeet decoder/joint (`decoder_joint-model.onnx`) in {}",
-                            dir.display()
-                        ),
-                    )
-                })?;
-        let vocab = find_first_existing(dir, &["vocab.txt", "tokens.txt"]).ok_or_else(|| {
+        let inventory = VoiceModelInventory::from_dir(dir);
+        let encoder = inventory.encoder.ok_or_else(|| {
+            PortError::new(
+                "asr",
+                format!(
+                    "missing Parakeet encoder (`encoder-model.onnx`) in {}",
+                    dir.display()
+                ),
+            )
+        })?;
+        let decoder_joint = inventory.decoder_joint.ok_or_else(|| {
+            PortError::new(
+                "asr",
+                format!(
+                    "missing Parakeet decoder/joint (`decoder_joint-model.onnx`) in {}",
+                    dir.display()
+                ),
+            )
+        })?;
+        let vocab = inventory.vocab.ok_or_else(|| {
             PortError::new(
                 "asr",
                 format!(
@@ -85,21 +84,13 @@ impl ParakeetModelPaths {
                 ),
             )
         })?;
-        let silero_vad = find_first_existing(dir, &["silero_vad.onnx", "silero_vad_v5.onnx"]);
         Ok(Self {
             encoder,
             decoder_joint,
             vocab,
-            silero_vad,
+            silero_vad: inventory.silero_vad,
         })
     }
-}
-
-fn find_first_existing(dir: &Path, names: &[&str]) -> Option<PathBuf> {
-    names
-        .iter()
-        .map(|name| dir.join(name))
-        .find(|candidate| candidate.is_file())
 }
 
 /// Parakeet TDT v3 local ONNX transcriber backed by `ort` (CPU default, CUDA EP under `--features cuda`).
